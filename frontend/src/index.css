@@ -3139,6 +3139,7 @@ html, body, #root {
 }
 
 .chat-drawer {
+  position: relative;
   width: min(560px, 100vw);
   height: 100%;
   max-height: 100dvh;
@@ -3251,6 +3252,23 @@ html, body, #root {
   color: var(--red-400);
   background: var(--red-bg);
   font-size: 14px;
+}
+
+.chat-model-toast {
+  position: absolute;
+  right: 18px;
+  bottom: 86px;
+  z-index: 10;
+  max-width: calc(100% - 36px);
+  padding: 10px 14px;
+  border: 1px solid rgba(34, 211, 238, 0.28);
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+  font-size: 13px;
+  line-height: 1.4;
+  animation: fadeIn 0.16s ease-out;
 }
 
 .chat-empty-state {
@@ -4179,6 +4197,30 @@ html, body, #root {
   flex-direction: column;
   align-items: flex-start;
   gap: 8px;
+}
+
+.auto-solve-validation-details {
+  width: 100%;
+  color: var(--text-secondary);
+}
+
+.auto-solve-validation-details summary {
+  cursor: pointer;
+  color: var(--text-primary);
+}
+
+.auto-solve-validation-details pre {
+  max-height: 220px;
+  margin: 8px 0 0;
+  padding: 8px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 10px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 .feedback-link-button {

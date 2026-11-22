@@ -499,7 +499,7 @@ def apply_automatic_repair(
             changed_by=ledger.ChangedBy.AI,
             details=f"Automatic repair for issue {issue_id} failed verification test suite.",
             issue_id=issue_id,
-            validation_result=val_result.output_log[:1000],
+            validation_result=val_result.output_log[:8000],
             status=ledger.LedgerStatus.FAILED,
             workspace_root=str(root),
         )

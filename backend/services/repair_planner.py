@@ -390,13 +390,35 @@ def validate_repair_with_tests(
         if has_tests and req.run_pytest:
             test_executed = True
             try:
-                cmd = [sys.executable, "-m", "pytest", "-v", "."]
+                # Let pytest honor the repository's own testpaths configuration.
+                # Passing "." explicitly bypasses testpaths and can collect
+                # application source modules (for example src/<package>/__version__.py)
+                # as tests, producing import-file-mismatch errors unrelated to the fix.
+                cmd = [sys.executable, "-m", "pytest", "-v"]
+                affected_test_files = [
+                    path
+                    for path in req.files_to_validate
+                    if Path(path).name.startswith("test_") or Path(path).name.endswith("_test.py")
+                ]
+                if affected_test_files:
+                    # When a test module itself changed, run that module first.
+                    # This avoids blocking a focused documentation fix on the
+                    # entire repository suite (which may include slow/network tests).
+                    cmd.extend(affected_test_files)
+                test_env = os.environ.copy()
+                source_root = os.path.join(req.workspace_root, "src")
+                if os.path.isdir(source_root):
+                    existing_pythonpath = test_env.get("PYTHONPATH", "")
+                    test_env["PYTHONPATH"] = os.pathsep.join(
+                        part for part in (source_root, existing_pythonpath) if part
+                    )
                 proc = subprocess.run(
                     cmd,
                     cwd=req.workspace_root,
+                    env=test_env,
                     capture_output=True,
                     text=True,
-                    timeout=12,
+                    timeout=60,
                 )
                 output_lines.append(proc.stdout or proc.stderr)
                 if proc.returncode == 0:

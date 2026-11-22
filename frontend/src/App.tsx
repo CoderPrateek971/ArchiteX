@@ -141,7 +141,7 @@ export default function App() {
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [autoSolvingId, setAutoSolvingId] = useState<string | null>(null);
-  const [autoSolveFeedback, setAutoSolveFeedback] = useState<{ key: string; message: string } | null>(null);
+  const [autoSolveFeedback, setAutoSolveFeedback] = useState<{ key: string; message: string; details?: string } | null>(null);
   const [repairNotice, setRepairNotice] = useState<string | null>(null);
 
   // Architecture & Onboarding & Chat States
@@ -617,7 +617,11 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
         );
         setLedgerRefresh((prev) => prev + 1);
       } else {
-        setAutoSolveFeedback({ key: findingKey, message: res.explanation || "The repair could not be applied." });
+        setAutoSolveFeedback({
+          key: findingKey,
+          message: res.explanation || "The repair could not be applied.",
+          details: res.output_logs || undefined,
+        });
       }
     } catch (err) {
       console.error(err);
@@ -1125,6 +1129,12 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
                         {autoSolveFeedback?.key === findingKey && (
                           <div className="auto-solve-feedback" role="status">
                             <span>{autoSolveFeedback.message}</span>
+                            {autoSolveFeedback.details && (
+                              <details className="auto-solve-validation-details">
+                                <summary>Show validation output</summary>
+                                <pre>{autoSolveFeedback.details}</pre>
+                              </details>
+                            )}
                             {(autoSolveFeedback.message.includes("has changed since") || autoSolveFeedback.message.includes("Could not find") || autoSolveFeedback.message.includes("Folder access was not granted")) && (
                               <button
                                 type="button"

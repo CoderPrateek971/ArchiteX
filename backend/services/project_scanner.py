@@ -509,14 +509,14 @@ def clone_git_repo(
     url: str,
     dest_dir: Path,
     branch: Optional[str] = None,
-    timeout_seconds: int = 60,
+    timeout_seconds: int = 300,
 ) -> tuple[Path, dict[str, Any]]:
     """
     Safely clones a Git repository into dest_dir:
     - Uses shallow clone (--depth 1) for speed and disk conservation
     - Handles branch / tag selection
     - Captures commit hash and branch metadata
-    - Times out after timeout_seconds
+    - Allows up to five minutes for slower connections or larger repositories
     """
     dest_dir = dest_dir.resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -545,7 +545,10 @@ def clone_git_repo(
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        raise ValueError(f"Git clone timed out after {timeout_seconds} seconds.") from exc
+        raise ValueError(
+            f"Git clone timed out after {timeout_seconds} seconds. "
+            "Check your network connection and try again."
+        ) from exc
     except Exception as exc:
         raise ValueError(f"Failed to execute git clone: {exc}") from exc
 

@@ -490,9 +490,11 @@ def route_and_generate(
         primary_model = override_model
         fallback_chain = [override_model]
         if override_model.startswith("gemini/") and is_key_configured("GEMINI_API_KEY"):
-            # Keep Q&A on Gemini if the configured model ID is unavailable to
-            # this API key, before dropping to the local AST answer.
-            fallback_chain.append("gemini/gemini-3.8-flash")
+            # Try distinct Gemini models before dropping to the local AST answer.
+            # Avoid retrying the configured model as its own fallback.
+            for gemini_fallback in ("gemini/gemini-3.8-flash", "gemini/gemini-3.6-flash"):
+                if gemini_fallback not in fallback_chain:
+                    fallback_chain.append(gemini_fallback)
         fallback_chain.append("architex-local-engine")
     else:
         primary_model, fallback_chain = select_best_model(detected_task, strategy)
@@ -531,12 +533,28 @@ def route_and_generate(
                 "model": candidate,
                 "messages": messages,
                 "timeout": 30,
-                "num_retries": 1,
+                # Handle retries ourselves so 429 quota errors immediately
+                # move to another model instead of repeating the same request.
+                "num_retries": 0,
             }
             if json_mode:
                 kwargs["response_format"] = {"type": "json_object"}
 
-            response = completion(**kwargs)
+            for attempt in range(2):
+                try:
+                    response = completion(**kwargs)
+                    break
+                except Exception as exc:
+                    transient_failure = (
+                        isinstance(exc, (ServiceUnavailableError, APIConnectionError, Timeout))
+                        or "503" in str(exc)
+                    )
+                    if attempt == 0 and transient_failure:
+                        logger.warning("Transient failure for %s; retrying once before fallback.", candidate)
+                        time.sleep(1.0)
+                        continue
+                    raise
+
             final_content = response.choices[0].message.content or ""
             latency_ms = (time.time() - model_start) * 1000
             HEALTH_TRACKER.record_success(candidate, latency_ms)

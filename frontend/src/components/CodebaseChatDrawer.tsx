@@ -10,7 +10,6 @@ import {
   HelpCircle,
   Key,
   Check,
-  RotateCcw,
 } from "lucide-react";
 import { askCodebase, errorMessage, getLLMStatus, setGeminiApiKey, type LLMStatus } from "../lib/api";
 import type { CodebaseQnAResponse, GraphPayload } from "../lib/types";
@@ -42,6 +41,7 @@ export default function CodebaseChatDrawer({
   const [history, setHistory] = useState<QAItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [modelNotice, setModelNotice] = useState<string | null>(null);
 
   // Gemini API Key state
   const [llmStatus, setLlmStatus] = useState<LLMStatus | null>(null);
@@ -55,6 +55,12 @@ export default function CodebaseChatDrawer({
       void fetchStatus();
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!modelNotice) return;
+    const timer = window.setTimeout(() => setModelNotice(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [modelNotice]);
 
   const fetchStatus = async () => {
     try {
@@ -98,8 +104,13 @@ export default function CodebaseChatDrawer({
     try {
       const response = await askCodebase(cleanQ, graph);
       setHistory((prev) => [response, ...prev]);
-    } catch (err) {
-      setError(errorMessage(err));
+      setModelNotice(response.fallback_used
+        ? response.model_used === "architex-local-engine"
+          ? "Gemini is unavailable. Showing the local codebase answer."
+          : "The primary model is unavailable. Showing a fallback answer."
+        : null);
+    } catch {
+      setModelNotice("The AI service could not be reached. Please try again.");
     } finally {
       setLoading(false);
     }
@@ -128,14 +139,7 @@ export default function CodebaseChatDrawer({
             <div>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <h3 className="drawer-title">Codebase Intelligence Q&A</h3>
-                {llmStatus?.active_provider === "gemini" ? (
-                  <span
-                    className="llm-pill connected"
-                    title={`Connected via ${llmStatus.primary_model}`}
-                  >
-                    <Sparkles size={10} /> Gemini Configured
-                  </span>
-                ) : llmStatus?.has_gemini_key ? (
+                {llmStatus?.active_provider === "gemini" ? null : llmStatus?.has_gemini_key ? (
                   <span
                     className="llm-pill warning"
                     title={`Gemini key is configured; codebase Q&A currently uses ${llmStatus.primary_model}`}
@@ -232,6 +236,12 @@ export default function CodebaseChatDrawer({
           </div>
         </div>
 
+        {modelNotice && (
+          <div className="chat-model-toast" role="status" aria-live="polite">
+            {modelNotice}
+          </div>
+        )}
+
         {/* Chat History Container */}
         <div className="chat-history-container">
           {error && <div className="chat-error-banner">{error}</div>}
@@ -264,32 +274,18 @@ export default function CodebaseChatDrawer({
                 <div className="qa-answer-header">
                   <span className="qa-label text-cyan">A:</span>
                   {item.model_used && (
-                    <span className="arch-ai-tag">
+                    <span
+                      className="arch-ai-tag"
+                      title={item.model_used === "architex-local-engine"
+                        ? "Local AST answer"
+                        : `Gemini answer${item.model_used ? ` (${item.model_used})` : ""}`}
+                      aria-label={item.model_used === "architex-local-engine" ? "Local AST answer" : "Gemini answer"}
+                    >
                       <Sparkles size={11} />
-                      {item.model_used === "architex-local-engine" ? "Local AST answer" : item.model_used}
+                      {item.model_used === "architex-local-engine" ? "LA" : "GA"}
                     </span>
                   )}
                 </div>
-                {item.fallback_used && (
-                  <div className="chat-fallback-note" role="status">
-                    <span>
-                      {item.model_used === "architex-local-engine"
-                        ? `Gemini did not return an answer, so this response uses the scanned files. ${item.fallback_reason || ""}`
-                        : `The primary model was unavailable; answered with ${item.model_used || "the Gemini fallback model"}. ${item.fallback_reason || ""}`}
-                    </span>
-                    {item.model_used === "architex-local-engine" && (
-                      <button
-                        type="button"
-                        className="chat-retry-btn"
-                        onClick={() => void handleAsk(item.question)}
-                        disabled={loading}
-                      >
-                        {loading ? <Loader2 size={13} className="animate-spin" /> : <RotateCcw size={13} />}
-                        Retry Gemini
-                      </button>
-                    )}
-                  </div>
-                )}
                 <div className="qa-answer-body">
                   <MarkdownRenderer content={item.answer} compact />
                 </div>
