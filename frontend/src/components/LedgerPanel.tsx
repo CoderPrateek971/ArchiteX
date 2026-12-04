@@ -8,7 +8,6 @@ import {
   User,
   CheckCircle2,
   AlertTriangle,
-  FileCode,
   Tag,
   ShieldCheck,
   ShieldAlert,

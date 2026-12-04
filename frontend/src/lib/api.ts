@@ -5,15 +5,12 @@ import type {
   CodebaseQnAResponse,
   DebtReport,
   GraphPayload,
-  GuidedRepairPlan,
   LedgerEntry,
   LedgerLogRequest,
   ModelProfile,
   OptimizationStrategy,
   RouterResponse,
   TaskType,
-  TestValidationRequest,
-  TestValidationResult,
   OnboardingDocResponse,
   RepairApplyRequest,
   RepairApplyResult,
@@ -23,8 +20,7 @@ import type {
 // Common API Client — Ownership Map (All Members)
 //   - Nishtha (Modules 1 & 2): uploadRepo, cloneRepo, downloadUpdatedWorkspace, deleteWorkspace,
 //                              explainArchitecture, generateOnboarding, askCodebase
-//   - Prateek (Modules 3, 4 & 5): analyzeDebt, fetchRouterModels, routerGenerate, routerCompare,
-//                                 validateRepairTests
+//   - Prateek (Modules 3, 4 & 5): analyzeDebt, fetchRouterModels, routerGenerate, routerCompare
 //   - Rayna (Modules 6 & 7): applyAutomaticRepair, fetchLedger, logLedgerChange, rollbackLedgerChange
 // =====================================================================
 
@@ -142,16 +138,6 @@ export async function routerCompare(payload: {
   return data;
 }
 
-// =====================================================================
-// [Prateek | Module 5] Guided Repair Planner & Test Validator API
-// =====================================================================
-
-export async function validateRepairTests(
-  payload: TestValidationRequest
-): Promise<TestValidationResult> {
-  const { data } = await api.post<TestValidationResult>("/api/repair/validate-tests", payload);
-  return data;
-}
 // --- [Nishtha | Modules 1 & 2] Workspace Cleanup & Architecture / Onboarding / Q&A ---
 export async function deleteWorkspace(workspaceId: string): Promise<void> {
   try {

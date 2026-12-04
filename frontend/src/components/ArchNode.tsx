@@ -1,4 +1,3 @@
-import React from "react";
 import { Box, FileCode, Package, Workflow } from "lucide-react";
 import { Handle, Position, type NodeProps } from "reactflow";
 import type { GraphNodeData } from "../lib/types";

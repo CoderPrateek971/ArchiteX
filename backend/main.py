@@ -1,6 +1,3 @@
-import os
-import sqlite3
-from datetime import datetime
 from typing import Optional, List
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
@@ -27,7 +24,6 @@ from services.architecture_explainer import (
     answer_codebase_question,
     generate_onboarding_documentation,
 )
-from services.ast_parser import ingest_zip
 from services.workspace_manager import (
     create_workspace_from_zip,
     create_workspace_from_git,
@@ -39,10 +35,8 @@ from services.workspace_manager import (
 # --- [Prateek | Modules 3, 4 & 5] Debt Analyzer, AI Router & Guided Repair Imports ---
 from services.debt_detector import DebtReport, GraphPayload, analyze_debt
 from services.repair_planner import (
-    GuidedRepairPlan,
     TestValidationRequest,
     TestValidationResult,
-    generate_guided_repair_plan,
     validate_repair_with_tests,
 )
 from services.llm_router import (
