@@ -1,16 +1,20 @@
 import ast
-import hashlib
 import io
 import logging
 import os
 import tokenize
-import uuid
 from pathlib import Path
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
 from database import ledger
+from database.ledger import (
+    _atomic_write,
+    _compute_hash,
+    _is_relative_to,
+    _normalize_code,
+)
 from services.repair_planner import (
     TestValidationRequest,
     TestValidationResult,
@@ -51,37 +55,30 @@ class RepairApplyResult(BaseModel):
     updated_files: dict[str, str] = Field(default_factory=dict)
 
 
-def _normalize_code(code: str) -> str:
-    """Normalize line endings and whitespace for cross-platform comparison."""
-    if not code:
-        return ""
-    lines = code.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    return "\n".join(line.rstrip() for line in lines).strip()
-
-
-def _compute_hash(code: str) -> str:
-    return hashlib.sha256(_normalize_code(code).encode("utf-8")).hexdigest()
-
-
-def _is_relative_to(path: Path, root: Path) -> bool:
-    try:
-        path.resolve().relative_to(root.resolve())
-        return True
-    except ValueError:
-        return False
-
-
-def _atomic_write(target_path: Path, content: str) -> None:
-    """Safely write code using an atomic rename operation."""
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = target_path.parent / f".tmp_{target_path.name}_{uuid.uuid4().hex}"
-    try:
-        temp_path.write_text(content, encoding="utf-8")
-        temp_path.replace(target_path)
-    except Exception:
-        if temp_path.exists():
-            temp_path.unlink(missing_ok=True)
-        raise
+def _failure_result(
+    issue_id: str,
+    file_path: str,
+    severity: str,
+    validation_status: str,
+    explanation: str,
+    rollback_status: str = "NOT_APPLICABLE",
+    output_logs: str = "",
+    change_id: Optional[int] = None,
+    details: Optional[list[dict[str, Any]]] = None,
+) -> RepairApplyResult:
+    """Build a standardized failed/rejected RepairApplyResult payload."""
+    return RepairApplyResult(
+        success=False,
+        issue_id=issue_id,
+        file_path=file_path,
+        severity=severity,
+        validation_status=validation_status,
+        output_logs=output_logs,
+        rollback_status=rollback_status,
+        explanation=explanation,
+        change_id=change_id,
+        details=details or [],
+    )
 
 
 def _rename_identifier_tokens(source: str, old_name: str, new_name: str) -> str:
@@ -169,8 +166,7 @@ def _apply_workspace_rename(
     except Exception as exc:
         for path in reversed(written):
             _atomic_write(path, originals[path])
-        return RepairApplyResult(
-            success=False,
+        return _failure_result(
             issue_id=issue_id,
             file_path=str(primary_path.relative_to(root)),
             severity=severity,
@@ -214,8 +210,7 @@ def _apply_workspace_rename(
     except Exception as exc:
         # The ledger's combined write restores the original snapshots if the
         # write or audit insert fails, so the failed rename remains unapplied.
-        return RepairApplyResult(
-            success=False,
+        return _failure_result(
             issue_id=issue_id,
             file_path=str(primary_path.relative_to(root)),
             severity=severity,
@@ -272,31 +267,17 @@ def apply_automatic_repair(
 
     # 1. Gate: Explicit human or system approval
     if not approval:
-        return RepairApplyResult(
-            success=False,
-            issue_id=issue_id,
-            file_path=clean_path,
-            severity=severity,
-            validation_status="REJECTED",
-            output_logs="",
-            rollback_status="NOT_APPLICABLE",
-            explanation="Automatic repair rejected: Explicit approval is required before applying automated code changes.",
+        return _failure_result(
+            issue_id, clean_path, severity, "REJECTED",
+            "Automatic repair rejected: Explicit approval is required before applying automated code changes.",
         )
 
     # 2. Gate: Severity restriction (Only LOW severity fixes are eligible for automated application)
     if sev_normalized != "low":
-        return RepairApplyResult(
-            success=False,
-            issue_id=issue_id,
-            file_path=clean_path,
-            severity=severity,
-            validation_status="REJECTED",
-            output_logs="",
-            rollback_status="NOT_APPLICABLE",
-            explanation=(
-                f"Automatic repair rejected: Automatic application is strictly restricted to LOW severity fixes. "
-                f"'{severity}' severity issues require guided developer review and manual verification."
-            ),
+        return _failure_result(
+            issue_id, clean_path, severity, "REJECTED",
+            f"Automatic repair rejected: Automatic application is strictly restricted to LOW severity fixes. "
+            f"'{severity}' severity issues require guided developer review and manual verification.",
         )
 
     # 3. Resolve and validate workspace boundary
@@ -318,40 +299,26 @@ def apply_automatic_repair(
             resolved_target = (root / target_file).resolve()
 
         if not _is_relative_to(resolved_target, root):
-            return RepairApplyResult(
-                success=False,
-                issue_id=issue_id,
-                file_path=clean_path,
-                severity=severity,
-                validation_status="BLOCKED",
-                output_logs="",
-                rollback_status="NOT_APPLICABLE",
-                explanation=f"Security violation: Target file '{clean_path}' is outside workspace '{root}'. Path traversal blocked.",
+            return _failure_result(
+                issue_id, clean_path, severity, "BLOCKED",
+                f"Security violation: Target file '{clean_path}' is outside workspace '{root}'. Path traversal blocked.",
             )
     except Exception as exc:
-        return RepairApplyResult(
-            success=False,
-            issue_id=issue_id,
-            file_path=clean_path,
-            severity=severity,
-            validation_status="BLOCKED",
-            output_logs="",
-            rollback_status="NOT_APPLICABLE",
-            explanation=f"Workspace path resolution failed: {exc}",
+        return _failure_result(
+            issue_id, clean_path, severity, "BLOCKED",
+            f"Workspace path resolution failed: {exc}",
         )
 
     if rename_symbol_from or rename_symbol_to:
         if not (rename_symbol_from and rename_symbol_to):
-            return RepairApplyResult(
-                success=False, issue_id=issue_id, file_path=clean_path, severity=severity,
-                validation_status="REJECTED", output_logs="", rollback_status="NOT_APPLICABLE",
-                explanation="Both the current and replacement function names are required.",
+            return _failure_result(
+                issue_id, clean_path, severity, "REJECTED",
+                "Both the current and replacement function names are required.",
             )
         if not resolved_target.is_file():
-            return RepairApplyResult(
-                success=False, issue_id=issue_id, file_path=clean_path, severity=severity,
-                validation_status="NOT_FOUND", output_logs="", rollback_status="NOT_APPLICABLE",
-                explanation=f"Target file does not exist on disk: {resolved_target}",
+            return _failure_result(
+                issue_id, clean_path, severity, "NOT_FOUND",
+                f"Target file does not exist on disk: {resolved_target}",
             )
         try:
             return _apply_workspace_rename(
@@ -366,23 +333,13 @@ def apply_automatic_repair(
                 issue_description=issue_description,
             )
         except ValueError as exc:
-            return RepairApplyResult(
-                success=False, issue_id=issue_id, file_path=clean_path, severity=severity,
-                validation_status="CONFLICT", output_logs="", rollback_status="NOT_APPLICABLE",
-                explanation=str(exc),
-            )
+            return _failure_result(issue_id, clean_path, severity, "CONFLICT", str(exc))
 
     # 4. Check file existence and read original source
     if not resolved_target.is_file():
-        return RepairApplyResult(
-            success=False,
-            issue_id=issue_id,
-            file_path=clean_path,
-            severity=severity,
-            validation_status="NOT_FOUND",
-            output_logs="",
-            rollback_status="NOT_APPLICABLE",
-            explanation=f"Target file does not exist on disk: {resolved_target}",
+        return _failure_result(
+            issue_id, clean_path, severity, "NOT_FOUND",
+            f"Target file does not exist on disk: {resolved_target}",
         )
 
     original_code = resolved_target.read_text(encoding="utf-8", errors="replace")
@@ -391,31 +348,17 @@ def apply_automatic_repair(
     if original_code_hash:
         current_hash = _compute_hash(original_code)
         if current_hash != original_code_hash:
-            return RepairApplyResult(
-                success=False,
-                issue_id=issue_id,
-                file_path=clean_path,
-                severity=severity,
-                validation_status="CONFLICT",
-                output_logs="",
-                rollback_status="NOT_APPLICABLE",
-                explanation=(
-                    f"Concurrency conflict: Target file '{clean_path}' has been modified since the proposed fix was generated. "
-                    f"Expected hash {original_code_hash[:12]}… but found {current_hash[:12]}… Automatic repair aborted."
-                ),
+            return _failure_result(
+                issue_id, clean_path, severity, "CONFLICT",
+                f"Concurrency conflict: Target file '{clean_path}' has been modified since the proposed fix was generated. "
+                f"Expected hash {original_code_hash[:12]}… but found {current_hash[:12]}… Automatic repair aborted.",
             )
 
     if expected_original_code is not None:
         if _normalize_code(original_code) != _normalize_code(expected_original_code):
-            return RepairApplyResult(
-                success=False,
-                issue_id=issue_id,
-                file_path=clean_path,
-                severity=severity,
-                validation_status="CONFLICT",
-                output_logs="",
-                rollback_status="NOT_APPLICABLE",
-                explanation="Concurrency conflict: Current file contents differ from expected base code. Repair aborted.",
+            return _failure_result(
+                issue_id, clean_path, severity, "CONFLICT",
+                "Concurrency conflict: Current file contents differ from expected base code. Repair aborted.",
             )
 
     # 6. Pre-flight static Python AST validation

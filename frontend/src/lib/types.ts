@@ -192,24 +192,6 @@ export type GuidedRepairPlan = {
   test_validation_command: string;
 };
 
-export type TestValidationRequest = {
-  files_to_validate: string[];
-  workspace_root?: string | null;
-  code_overrides?: Record<string, string>;
-  run_pytest?: boolean;
-};
-
-export type TestValidationResult = {
-  passed: boolean;
-  syntax_passed: boolean;
-  tests_passed: boolean;
-  total_tests: number;
-  passed_tests: number;
-  failed_tests: number;
-  output_log: string;
-  details: { file: string; check: string; status: string; error?: string }[];
-};
-
 export type StructuredRemediationPlan = {
   target_file: string;
   severity: Severity;

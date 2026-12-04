@@ -7,11 +7,9 @@ import {
   Workflow,
   Search,
   Cpu,
-  Database,
-  ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import type { ArchitectureReport, FileResponsibility } from "../lib/types";
+import type { ArchitectureReport } from "../lib/types";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 
 type Props = {

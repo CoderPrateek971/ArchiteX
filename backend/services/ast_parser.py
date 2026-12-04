@@ -1,35 +1,16 @@
 import ast
-import io
 import os
-import tempfile
-import zipfile
 from pathlib import Path
 
 from services.project_scanner import (
     IRRELEVANT_DIRS,
     MAX_FILE_BYTES,
-    MAX_ZIP_BYTES,
-    detect_repo_root,
-    extract_zip_archive,
     is_irrelevant_dir,
     is_python_file,
-    validate_zip_archive,
 )
 
 SKIP_DIRS = IRRELEVANT_DIRS
 MAX_PY_BYTES = MAX_FILE_BYTES
-
-
-def ingest_zip(zip_bytes: bytes) -> dict:
-    """Unzip a Python repo and return a React Flow graph of files, classes, functions, and imports."""
-    valid, err = validate_zip_archive(zip_bytes)
-    if not valid:
-        raise ValueError(err or "Invalid zip archive.")
-
-    with tempfile.TemporaryDirectory() as tmp:
-        dest = Path(tmp)
-        repo_root = extract_zip_archive(zip_bytes, dest)
-        return build_graph(repo_root)
 
 
 def build_graph(repo_root: Path, python_files: list[Path] | None = None) -> dict:
@@ -108,18 +89,7 @@ def build_graph(repo_root: Path, python_files: list[Path] | None = None) -> dict
                 edges.append(_edge(class_id, method_id, kind="contains", label="method"))
 
                 # Method call dependencies
-                for called in method.get("calls", []):
-                    called_clean = called.split(".")[-1]
-                    target_func_id = (
-                        func_symbol_map.get(called)
-                        or func_symbol_map.get(called_clean)
-                        or class_symbol_map.get(called)
-                        or class_symbol_map.get(called_clean)
-                    )
-                    if target_func_id and target_func_id != method_id:
-                        edge_id = f"e:calls:{method_id}:{target_func_id}"
-                        if not any(e["id"] == edge_id for e in edges):
-                            edges.append(_edge(method_id, target_func_id, kind="calls", label=f"calls {called_clean}", extra_id=edge_id))
+                _add_call_edges(method_id, method.get("calls", []), func_symbol_map, class_symbol_map, edges)
 
         for func in file_info["functions"]:
             func_id = _func_id(file_info["path"], func["name"])
@@ -127,18 +97,7 @@ def build_graph(repo_root: Path, python_files: list[Path] | None = None) -> dict
             edges.append(_edge(file_id, func_id, kind="contains", label="defines"))
 
             # Function call dependencies
-            for called in func.get("calls", []):
-                called_clean = called.split(".")[-1]
-                target_func_id = (
-                    func_symbol_map.get(called)
-                    or func_symbol_map.get(called_clean)
-                    or class_symbol_map.get(called)
-                    or class_symbol_map.get(called_clean)
-                )
-                if target_func_id and target_func_id != func_id:
-                    edge_id = f"e:calls:{func_id}:{target_func_id}"
-                    if not any(e["id"] == edge_id for e in edges):
-                        edges.append(_edge(func_id, target_func_id, kind="calls", label=f"calls {called_clean}", extra_id=edge_id))
+            _add_call_edges(func_id, func.get("calls", []), func_symbol_map, class_symbol_map, edges)
 
         for imp in file_info["imports"]:
             target_path = _resolve_import(file_info["path"], imp, file_index)
@@ -177,12 +136,26 @@ def build_graph(repo_root: Path, python_files: list[Path] | None = None) -> dict
     return {"nodes": nodes, "edges": edges}
 
 
-def _safe_extract(zip_bytes: bytes, dest: Path) -> None:
-    extract_zip_archive(zip_bytes, dest)
-
-
-def _detect_repo_root(extracted: Path) -> Path:
-    return detect_repo_root(extracted)
+def _add_call_edges(
+    caller_id: str,
+    calls: list[str],
+    func_symbol_map: dict[str, str],
+    class_symbol_map: dict[str, str],
+    edges: list[dict],
+) -> None:
+    """Resolve outgoing symbol calls and append unique call edges."""
+    for called in calls:
+        called_clean = called.split(".")[-1]
+        target_id = (
+            func_symbol_map.get(called)
+            or func_symbol_map.get(called_clean)
+            or class_symbol_map.get(called)
+            or class_symbol_map.get(called_clean)
+        )
+        if target_id and target_id != caller_id:
+            edge_id = f"e:calls:{caller_id}:{target_id}"
+            if not any(e["id"] == edge_id for e in edges):
+                edges.append(_edge(caller_id, target_id, kind="calls", label=f"calls {called_clean}", extra_id=edge_id))
 
 
 def _iter_python_files(repo_root: Path):

@@ -23,60 +23,67 @@ def init_workspace_dir() -> Path:
     return WORKSPACES_DIR
 
 
+def _allocate_workspace_dest() -> tuple[str, Path]:
+    """Create a fresh isolated workspace folder and return (workspace_id, repo_dest)."""
+    init_workspace_dir()
+    workspace_id = uuid.uuid4().hex[:12]
+    dest = WORKSPACES_DIR / workspace_id / "repo"
+    dest.mkdir(parents=True, exist_ok=True)
+    return workspace_id, dest
+
+
+def _build_workspace_payload(
+    workspace_id: str,
+    repo_root: Path,
+    git_info: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Validate Python files, build the AST graph, and load file contents for a workspace."""
+    validation = scan_and_validate_project(repo_root)
+    if not validation.is_valid:
+        error_details = "; ".join(validation.errors) or "Project validation failed."
+        raise ValueError(error_details)
+
+    valid_py_paths = [repo_root / f.path for f in validation.python_files if f.is_valid_python]
+    graph = build_graph(repo_root, python_files=valid_py_paths)
+
+    file_map: dict[str, str] = {}
+    for f in validation.python_files:
+        full_path = repo_root / f.path
+        if full_path.is_file():
+            try:
+                file_map[f.path] = full_path.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                file_map[f.path] = ""
+
+    payload: dict[str, Any] = {
+        "workspace_id": workspace_id,
+        "repo_root": str(repo_root.resolve()),
+        "nodes": graph["nodes"],
+        "edges": graph["edges"],
+        "files": list(file_map.keys()),
+        "file_map": file_map,
+        "validation_summary": validation.model_dump(),
+    }
+    if git_info is not None:
+        payload["git_info"] = git_info
+    return payload
+
+
 def create_workspace_from_zip(zip_bytes: bytes, filename: str = "") -> dict[str, Any]:
     """
     Validates, extracts zip into a dedicated persistent workspace,
     filters irrelevant directories, identifies Python files, validates syntax,
     and returns graph + file_map + validation summary.
     """
-    init_workspace_dir()
-
-    # 1. Validate ZIP
     is_valid_zip, err = validate_zip_archive(zip_bytes)
     if not is_valid_zip:
         raise ValueError(f"Invalid ZIP archive: {err}")
 
-    workspace_id = uuid.uuid4().hex[:12]
-    workspace_path = WORKSPACES_DIR / workspace_id
-    workspace_path.mkdir(parents=True, exist_ok=True)
-
-    dest = workspace_path / "repo"
-    dest.mkdir(parents=True, exist_ok=True)
-
+    workspace_id, dest = _allocate_workspace_dest()
     try:
-        # 2. Extract securely
         extract_zip_archive(zip_bytes, dest)
         repo_root = detect_repo_root(dest)
-
-        # 3. Filter irrelevant directories, identify Python files, validate syntax
-        validation = scan_and_validate_project(repo_root)
-        if not validation.is_valid:
-            error_details = "; ".join(validation.errors) or "Project validation failed."
-            raise ValueError(error_details)
-
-        # 4. Build AST Graph for identified Python files
-        valid_py_paths = [repo_root / f.path for f in validation.python_files if f.is_valid_python]
-        graph = build_graph(repo_root, python_files=valid_py_paths)
-
-        # 5. Populate file_map
-        file_map: dict[str, str] = {}
-        for f in validation.python_files:
-            full_path = repo_root / f.path
-            if full_path.is_file():
-                try:
-                    file_map[f.path] = full_path.read_text(encoding="utf-8", errors="replace")
-                except Exception:
-                    file_map[f.path] = ""
-
-        return {
-            "workspace_id": workspace_id,
-            "repo_root": str(repo_root.resolve()),
-            "nodes": graph["nodes"],
-            "edges": graph["edges"],
-            "files": list(file_map.keys()),
-            "file_map": file_map,
-            "validation_summary": validation.model_dump(),
-        }
+        return _build_workspace_payload(workspace_id, repo_root)
     except Exception:
         cleanup_workspace(workspace_id)
         raise
@@ -88,54 +95,14 @@ def create_workspace_from_git(git_url: str, branch: Optional[str] = None) -> dic
     filters irrelevant directories, identifies Python files, validates syntax,
     and returns graph + file_map + validation summary + git_info.
     """
-    init_workspace_dir()
-
-    # 1. Validate Git URL
     is_valid_url, err = validate_git_url(git_url)
     if not is_valid_url:
         raise ValueError(f"Invalid Git URL: {err}")
 
-    workspace_id = uuid.uuid4().hex[:12]
-    workspace_path = WORKSPACES_DIR / workspace_id
-    workspace_path.mkdir(parents=True, exist_ok=True)
-
-    dest = workspace_path / "repo"
-    dest.mkdir(parents=True, exist_ok=True)
-
+    workspace_id, dest = _allocate_workspace_dest()
     try:
-        # 2. Clone Git repo safely
         repo_root, git_info = clone_git_repo(git_url, dest, branch=branch)
-
-        # 3. Filter irrelevant directories, identify Python files, validate syntax
-        validation = scan_and_validate_project(repo_root)
-        if not validation.is_valid:
-            error_details = "; ".join(validation.errors) or "Project validation failed."
-            raise ValueError(error_details)
-
-        # 4. Build AST Graph for identified Python files
-        valid_py_paths = [repo_root / f.path for f in validation.python_files if f.is_valid_python]
-        graph = build_graph(repo_root, python_files=valid_py_paths)
-
-        # 5. Populate file_map
-        file_map: dict[str, str] = {}
-        for f in validation.python_files:
-            full_path = repo_root / f.path
-            if full_path.is_file():
-                try:
-                    file_map[f.path] = full_path.read_text(encoding="utf-8", errors="replace")
-                except Exception:
-                    file_map[f.path] = ""
-
-        return {
-            "workspace_id": workspace_id,
-            "repo_root": str(repo_root.resolve()),
-            "nodes": graph["nodes"],
-            "edges": graph["edges"],
-            "files": list(file_map.keys()),
-            "file_map": file_map,
-            "validation_summary": validation.model_dump(),
-            "git_info": git_info,
-        }
+        return _build_workspace_payload(workspace_id, repo_root, git_info=git_info)
     except Exception:
         cleanup_workspace(workspace_id)
         raise

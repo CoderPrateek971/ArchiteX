@@ -25,7 +25,6 @@ import {
   BookOpen,
   MessageSquare,
   X,
-  Box,
   ArrowRight,
   Sun,
   Moon,
@@ -50,7 +49,6 @@ import {
   applyAutomaticRepair,
   explainArchitecture,
   generateOnboarding,
-  logLedgerChange,
   uploadRepo,
 } from "./lib/api";
 import type {
@@ -82,25 +80,35 @@ type DirectoryPickerWindow = Window & {
   showDirectoryPicker?: (options: { mode: "readwrite" }) => Promise<SourceDirectory>;
 };
 
+function normalizeLineEndings(code: string): string {
+  return code.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
+async function resolveLinkedFileHandle(
+  root: SourceDirectory,
+  relativePath: string,
+  invalidPathMessage: string
+): Promise<WritableFile> {
+  const parts = relativePath.replace(/\\/g, "/").split("/").filter(Boolean);
+  if (!parts.length || parts.some((part) => part === "." || part === "..")) {
+    throw new Error(invalidPathMessage);
+  }
+  let directory = root;
+  for (const part of parts.slice(0, -1)) {
+    directory = await directory.getDirectoryHandle(part);
+  }
+  return directory.getFileHandle(parts[parts.length - 1]);
+}
+
 async function writeLinkedSourceFile(
   root: SourceDirectory,
   relativePath: string,
   expectedOriginal: string,
   updatedCode: string
 ): Promise<void> {
-  const parts = relativePath.replace(/\\/g, "/").split("/").filter(Boolean);
-  if (!parts.length || parts.some((part) => part === "." || part === "..")) {
-    throw new Error("The target file path is not safe to write.");
-  }
-
-  let directory = root;
-  for (const part of parts.slice(0, -1)) {
-    directory = await directory.getDirectoryHandle(part);
-  }
-  const target = await directory.getFileHandle(parts[parts.length - 1]);
+  const target = await resolveLinkedFileHandle(root, relativePath, "The target file path is not safe to write.");
   const current = await (await target.getFile()).text();
-  const normalize = (code: string) => code.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  if (normalize(current) !== normalize(expectedOriginal)) {
+  if (normalizeLineEndings(current) !== normalizeLineEndings(expectedOriginal)) {
     throw new Error(`The linked folder's ${relativePath} differs from the uploaded ZIP. No local file was overwritten.`);
   }
 
@@ -321,21 +329,14 @@ export default function App() {
   relativePath: string,
   expectedOriginal: string
 ): Promise<void> {
-  const parts = relativePath.replace(/\\/g, "/").split("/").filter(Boolean);
-  if (!parts.length || parts.some((part) => part === "." || part === "..")) {
-    throw new Error("The target file path is not safe to read.");
-  }
-  let directory = root;
   try {
-    for (const part of parts.slice(0, -1)) directory = await directory.getDirectoryHandle(part);
-    const target = await directory.getFileHandle(parts[parts.length - 1]);
+    const target = await resolveLinkedFileHandle(root, relativePath, "The target file path is not safe to read.");
     const current = await (await target.getFile()).text();
-    const normalize = (code: string) => code.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-    if (normalize(current) !== normalize(expectedOriginal)) {
+    if (normalizeLineEndings(current) !== normalizeLineEndings(expectedOriginal)) {
       throw new Error(`${relativePath} has changed since ${fileName || "the ZIP"} was uploaded. No local changes were overwritten. Link another folder or upload the latest project ZIP.`);
     }
   } catch (err) {
-    if (err instanceof Error && (err.message.includes("has changed since") || err.message.includes("folder access"))) throw err;
+    if (err instanceof Error && (err.message.includes("has changed since") || err.message.includes("folder access") || err.message.includes("not safe to read"))) throw err;
     if (err instanceof DOMException && err.name === "NotAllowedError") {
       throw new Error("Chrome blocked access to this folder. Reset file access for localhost:3000 in Site settings, reload, and link the folder again.");
     }
@@ -353,12 +354,8 @@ async function ensureDirectoryWriteAccess(directory: SourceDirectory): Promise<v
 }
 
 async function linkedFileExists(root: SourceDirectory, relativePath: string): Promise<boolean> {
-  const parts = relativePath.replace(/\\/g, "/").split("/").filter(Boolean);
-  if (!parts.length || parts.some((part) => part === "." || part === "..")) return false;
   try {
-    let directory = root;
-    for (const part of parts.slice(0, -1)) directory = await directory.getDirectoryHandle(part);
-    await directory.getFileHandle(parts[parts.length - 1]);
+    await resolveLinkedFileHandle(root, relativePath, "Invalid path");
     return true;
   } catch {
     return false;
@@ -421,6 +418,19 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
   };
 
   // [Nishtha | Module 2] Open & Regenerate Onboarding Guide
+  const loadOnboardingDoc = async (activeGraph: GraphPayload) => {
+    setLoadingOnboarding(true);
+    setOnboardingError(null);
+    try {
+      const doc = await generateOnboarding(activeGraph);
+      setOnboardingDoc(doc);
+    } catch (err) {
+      setOnboardingError(errorMessage(err));
+    } finally {
+      setLoadingOnboarding(false);
+    }
+  };
+
   const handleOpenOnboarding = async () => {
     if (!graph) {
       setError("Please upload a ZIP archive or connect a Git repository first to generate an onboarding guide.");
@@ -429,30 +439,13 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
     setOnboardingOpen(true);
     setOnboardingError(null);
     if (!onboardingDoc && !loadingOnboarding) {
-      setLoadingOnboarding(true);
-      try {
-        const doc = await generateOnboarding(graph);
-        setOnboardingDoc(doc);
-      } catch (err) {
-        setOnboardingError(errorMessage(err));
-      } finally {
-        setLoadingOnboarding(false);
-      }
+      await loadOnboardingDoc(graph);
     }
   };
 
   const handleRegenerateOnboarding = async () => {
     if (!graph) return;
-    setLoadingOnboarding(true);
-    setOnboardingError(null);
-    try {
-      const doc = await generateOnboarding(graph);
-      setOnboardingDoc(doc);
-    } catch (err) {
-      setOnboardingError(errorMessage(err));
-    } finally {
-      setLoadingOnboarding(false);
-    }
+    await loadOnboardingDoc(graph);
   };
 
   // [Nishtha | Module 1] Export updated project ZIP & link local folder for write-back

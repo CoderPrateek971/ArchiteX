@@ -6,8 +6,6 @@ import {
   DollarSign,
   Award,
   Layers,
-  ArrowRight,
-  ShieldCheck,
   CheckCircle2,
   AlertTriangle,
   Play,
@@ -24,7 +22,6 @@ import type {
   ModelProfile,
   OptimizationStrategy,
   RouterResponse,
-  TaskType,
 } from "../lib/types";
 
 type Props = {

@@ -3,7 +3,6 @@ import fnmatch
 import io
 import os
 import re
-import shutil
 import subprocess
 import zipfile
 from pathlib import Path
