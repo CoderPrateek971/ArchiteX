@@ -8,7 +8,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-# Keep your AI services imports
+# =====================================================================
+# Common Entry Point — Ownership Map (All Members)
+#   - Nishtha (Modules 1 & 2): /api/upload-repo, /api/clone-repo, /api/workspace/*,
+#                              /api/explain-architecture, /api/generate-onboarding, /api/ask-codebase
+#   - Prateek (Modules 3, 4 & 5): /api/analyze-debt, /api/router/*, /generate,
+#                                 /api/repair/validate-tests, /api/llm/*
+#   - Rayna (Modules 6 & 7): /api/repair/apply, /api/ledger, /api/ledger/log, /api/ledger/rollback
+# =====================================================================
+
+# --- [Nishtha | Modules 1 & 2] Ingestion, AST Graph, Workspace & Explainer Imports ---
 from services.architecture_explainer import (
     ArchitectureReport,
     AskCodebaseRequest,
@@ -19,6 +28,15 @@ from services.architecture_explainer import (
     generate_onboarding_documentation,
 )
 from services.ast_parser import ingest_zip
+from services.workspace_manager import (
+    create_workspace_from_zip,
+    create_workspace_from_git,
+    read_workspace_file,
+    create_workspace_zip,
+    cleanup_workspace,
+)
+
+# --- [Prateek | Modules 3, 4 & 5] Debt Analyzer, AI Router & Guided Repair Imports ---
 from services.debt_detector import DebtReport, GraphPayload, analyze_debt
 from services.repair_planner import (
     GuidedRepairPlan,
@@ -40,13 +58,8 @@ from services.llm_router import (
     route_and_generate,
     save_gemini_api_key,
 )
-from services.workspace_manager import (
-    create_workspace_from_zip,
-    create_workspace_from_git,
-    read_workspace_file,
-    create_workspace_zip,
-    cleanup_workspace,
-)
+
+# --- [Rayna | Modules 6 & 7] Audit Ledger & Automatic Repair Imports ---
 from database import ledger
 from database.ledger import ConflictError
 from services.repair_engine import (
@@ -71,6 +84,7 @@ app.add_middleware(
 ledger.init_db()
 
 # --- 2. Pydantic Models ---
+# [Prateek | Module 4] Multi-Model AI Router request/response schemas
 class PromptRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
 
@@ -92,6 +106,7 @@ class RouterCompareRequest(BaseModel):
     system: Optional[str] = None
     strategy: OptimizationStrategy = OptimizationStrategy.BALANCED
 
+# [Rayna | Module 7] Audit Ledger & Rollback request schemas
 class LedgerLogRequest(BaseModel):
     file_path: str
     severity: str
@@ -110,6 +125,7 @@ class RollbackRequest(BaseModel):
     workspace_root: Optional[str] = None
 
 
+# [Prateek | Module 4] / [Nishtha | Module 2] LLM key & [Nishtha | Module 1] Git clone schemas
 class GeminiApiKeyRequest(BaseModel):
     api_key: str = Field(..., min_length=1, max_length=512)
 
@@ -117,7 +133,8 @@ class GitCloneRequest(BaseModel):
     url: str = Field(..., min_length=1, description="URL of the Git repository to clone")
     branch: Optional[str] = Field(None, description="Optional branch or tag name")
 
-# --- 3. Core AI Endpoints ---
+# --- 3. Core Endpoints ---
+# [Common | All Members] Service health & API index
 @app.get("/")
 def root() -> dict:
     return {
@@ -131,6 +148,7 @@ def root() -> dict:
 def health() -> dict:
     return {"status": "ok"}
 
+# [Prateek | Module 4] Direct completion & Multi-Model AI Router endpoints
 @app.post("/generate", response_model=PromptResponse)
 def generate(request: PromptRequest) -> PromptResponse:
     try:
@@ -168,6 +186,7 @@ def router_compare(req: RouterCompareRequest) -> ComparisonReport:
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Model comparison failed: {exc}") from exc
 
+# [Nishtha | Module 1] ZIP upload, Git clone & workspace lifecycle endpoints
 @app.post("/api/upload-repo")
 async def upload_repo(file: UploadFile = File(...)) -> dict:
     filename = (file.filename or "").lower()
@@ -228,6 +247,7 @@ def download_workspace(workspace_id: str) -> Response:
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to export updated project: {exc}") from exc
 
+# [Prateek | Modules 3 & 5] Technical Debt Analyzer & Guided Repair Test Validator
 @app.post("/api/analyze-debt", response_model=DebtReport)
 def analyze_repo_debt(graph: GraphPayload) -> DebtReport:
     try:
@@ -241,6 +261,7 @@ def validate_repair_tests(request: TestValidationRequest) -> TestValidationResul
         return validate_repair_with_tests(request)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Validation failed: {exc}") from exc
+# [Nishtha | Module 2] Architecture Explainer, Onboarding & Codebase Q&A endpoints
 @app.post("/api/explain-architecture", response_model=ArchitectureReport)
 def explain_architecture_endpoint(graph: GraphPayload) -> ArchitectureReport:
     try:
@@ -263,6 +284,7 @@ def ask_codebase_endpoint(request: AskCodebaseRequest) -> CodebaseQnAResponse:
         raise HTTPException(status_code=500, detail=f"Codebase Q&A failed: {exc}") from exc
 
 
+# [Shared | Prateek M4 & Nishtha M2] Active LLM provider status & Gemini key configuration
 @app.get("/api/llm/status")
 def llm_connection_status() -> dict:
     return get_llm_connection_status()
@@ -277,7 +299,7 @@ def configure_gemini_key(request: GeminiApiKeyRequest) -> dict:
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Could not save Gemini configuration: {exc}") from exc
 
-# --- 4. Ledger & Automatic Repair Endpoints ---
+# --- 4. [Rayna | Modules 6 & 7] Ledger, Conflict-Checked Rollback & Automatic Repair Endpoints ---
 @app.get("/api/ledger")
 def get_ledger() -> List[dict]:
     entries = ledger.list_logs()

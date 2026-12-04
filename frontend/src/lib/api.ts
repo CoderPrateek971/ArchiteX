@@ -19,6 +19,16 @@ import type {
   RepairApplyResult,
 } from "./types";
 
+// =====================================================================
+// Common API Client — Ownership Map (All Members)
+//   - Nishtha (Modules 1 & 2): uploadRepo, cloneRepo, downloadUpdatedWorkspace, deleteWorkspace,
+//                              explainArchitecture, generateOnboarding, askCodebase
+//   - Prateek (Modules 3, 4 & 5): analyzeDebt, fetchRouterModels, routerGenerate, routerCompare,
+//                                 validateRepairTests
+//   - Rayna (Modules 6 & 7): applyAutomaticRepair, fetchLedger, logLedgerChange, rollbackLedgerChange
+// =====================================================================
+
+// [Common | All Members] Shared Axios client & error formatter
 const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
 export const api = axios.create({
@@ -38,6 +48,7 @@ export function errorMessage(error: unknown): string {
   return "Something went wrong.";
 }
 
+// --- [Nishtha | Module 1] Repository Ingestion & Workspace Export ---
 export async function uploadRepo(file: File): Promise<GraphPayload> {
   const form = new FormData();
   form.append("file", file);
@@ -67,11 +78,13 @@ export async function downloadUpdatedWorkspace(workspaceId: string): Promise<voi
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+// --- [Prateek | Module 3] Technical Debt Analysis ---
 export async function analyzeDebt(graph: GraphPayload): Promise<DebtReport> {
   const { data } = await api.post<DebtReport>("/api/analyze-debt", graph);
   return data;
 }
 
+// --- [Rayna | Module 7] Audit Ledger History & Conflict-Checked Rollback ---
 export async function fetchLedger(): Promise<LedgerEntry[]> {
   const { data } = await api.get<LedgerEntry[]>("/api/ledger");
   return data;
@@ -91,7 +104,7 @@ export async function rollbackLedgerChange(id: number, workspaceRoot?: string): 
 }
 
 // =====================================================================
-// Module 6: Automatic Repair Engine API
+// [Rayna | Module 6] Automatic Repair Engine API
 // =====================================================================
 
 export async function applyAutomaticRepair(payload: RepairApplyRequest): Promise<RepairApplyResult> {
@@ -100,7 +113,7 @@ export async function applyAutomaticRepair(payload: RepairApplyRequest): Promise
 }
 
 // =====================================================================
-// Module 4: Multi-Model AI Router API
+// [Prateek | Module 4] Multi-Model AI Router API
 // =====================================================================
 
 export async function fetchRouterModels(): Promise<ModelProfile[]> {
@@ -130,7 +143,7 @@ export async function routerCompare(payload: {
 }
 
 // =====================================================================
-// Module 5: Guided Repair Planner & Test Validator API
+// [Prateek | Module 5] Guided Repair Planner & Test Validator API
 // =====================================================================
 
 export async function validateRepairTests(
@@ -139,6 +152,7 @@ export async function validateRepairTests(
   const { data } = await api.post<TestValidationResult>("/api/repair/validate-tests", payload);
   return data;
 }
+// --- [Nishtha | Modules 1 & 2] Workspace Cleanup & Architecture / Onboarding / Q&A ---
 export async function deleteWorkspace(workspaceId: string): Promise<void> {
   try {
     await api.delete(`/api/workspace/${workspaceId}`);
@@ -165,6 +179,7 @@ export async function askCodebase(question: string, graph: GraphPayload): Promis
   return data;
 }
 
+// --- [Shared | Prateek M4 & Nishtha M2] LLM Provider Status & Gemini API Key ---
 export type LLMStatus = {
   connected: boolean;
   primary_model: string;

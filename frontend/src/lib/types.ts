@@ -1,3 +1,11 @@
+// =====================================================================
+// Common Frontend Contracts — Ownership Map (All Members)
+//   - Nishtha (Modules 1 & 2): Knowledge Graph, Scanning, Explainer & Q&A Types
+//   - Prateek (Modules 3, 4 & 5): Debt Detection, Guided Repair & AI Router Types
+//   - Rayna (Modules 6 & 7): Automatic Repair Engine & Audit Ledger Types
+// =====================================================================
+
+// --- [Nishtha | Modules 1 & 2] Ingestion, Knowledge Graph & Codebase Explainer Types ---
 export type NodeKind = "file" | "class" | "function" | "module";
 
 export type GraphNodeData = {
@@ -130,6 +138,7 @@ export type GraphPayload = {
   git_info?: GitInfo;
 };
 
+// --- [Prateek | Modules 3 & 5] Technical Debt Analyzer & Guided Repair Planner Types ---
 export type Severity = "Low" | "Medium" | "High";
 
 export type RemediationStep = {
@@ -245,6 +254,7 @@ export type DebtReport = {
   };
 };
 
+// --- [Rayna | Module 7] Change History, Attribution & Rollback Ledger Types ---
 export type LedgerChangedBy = "AI" | "User";
 export type LedgerStatus = "active" | "rolled_back" | "failed";
 export type LedgerSeverity = "low" | "medium" | "high";
@@ -288,7 +298,7 @@ export type LedgerLogRequest = {
 };
 
 // =====================================================================
-// Module 6: Automatic Repair Engine Types
+// [Rayna | Module 6] Automatic Repair Engine Types
 // =====================================================================
 
 export type RepairApplyRequest = {
@@ -322,7 +332,7 @@ export type RepairApplyResult = {
 };
 
 // =====================================================================
-// Module 4: Multi-Model AI Router Types
+// [Prateek | Module 4] Multi-Model AI Router Types
 // =====================================================================
 
 export type TaskType =

@@ -1,3 +1,12 @@
+/**
+ * Common Dashboard Shell — Ownership Map (All Members)
+ *   - Common Shell: Theme toggle, tool switcher home, sidebar layout & resizer
+ *   - Nishtha (Modules 1 & 2): ZIP/Git upload & clone handlers, workspace export/reset,
+ *                              ArchitectureCanvas, ArchitectureView, OnboardingModal, CodebaseChatDrawer
+ *   - Prateek (Modules 3, 4 & 5): Debt triage tabs & finding cards, ModelRouterModal, ResolutionView
+ *   - Rayna (Modules 6 & 7): handleAutoSolve + local folder verification/write-back,
+ *                            handleLedgerRollback + LedgerPanel
+ */
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   AlertTriangle,
@@ -235,6 +244,7 @@ export default function App() {
     );
   }
 
+  // [Nishtha | Modules 1 & 2] Orchestrates post-ingestion Debt (M3) & Architecture/Onboarding (M2) flows
   async function processIngestedGraph(nextGraph: GraphPayload, label: string) {
     setGraph(nextGraph);
     setFileName(label);
@@ -280,6 +290,7 @@ export default function App() {
       .catch((err) => console.info("Background onboarding prefetch:", err));
   }
 
+  // [Nishtha | Module 1] ZIP upload handler
   async function handleFile(file: File) {
     if (!file.name.toLowerCase().endsWith(".zip")) {
       setError("Please upload a .zip archive of a Python repository.");
@@ -304,7 +315,8 @@ export default function App() {
     }
   }
 
-async function verifyLinkedSourceFile(
+  // [Rayna | Modules 6 & 7] Local folder write-back helpers for Auto-Repair & Rollback
+  async function verifyLinkedSourceFile(
   root: SourceDirectory,
   relativePath: string,
   expectedOriginal: string
@@ -353,6 +365,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
   }
 }
 
+  // [Nishtha | Module 1] Git repository clone handler
   async function handleGitClone(e: React.FormEvent) {
     e.preventDefault();
     const cleanUrl = gitUrl.trim();
@@ -381,7 +394,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
     }
   }
 
-  // Handle Complete Repository Reset
+  // [Nishtha | Module 1] Handle Complete Repository & Workspace Reset
   const handleReset = async () => {
     const currentWorkspaceId = graph?.workspace_id;
     setGraph(null);
@@ -407,7 +420,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
     }
   };
 
-  // Open Onboarding Guide
+  // [Nishtha | Module 2] Open & Regenerate Onboarding Guide
   const handleOpenOnboarding = async () => {
     if (!graph) {
       setError("Please upload a ZIP archive or connect a Git repository first to generate an onboarding guide.");
@@ -442,6 +455,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
     }
   };
 
+  // [Nishtha | Module 1] Export updated project ZIP & link local folder for write-back
   const handleDownloadUpdatedWorkspace = async () => {
     if (!graph?.workspace_id) {
       setError("This project has no downloadable workspace. Re-upload the ZIP or clone the repository, then retry.");
@@ -511,7 +525,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
     }
   }
 
-  // Handle AI Auto-Solving for Low Severity Issues using Module 6 Repair Engine
+  // [Rayna | Module 6] Handle AI Auto-Solving for Low Severity Issues using Repair Engine
   const handleAutoSolve = async (finding: DebtFinding) => {
     const cleanFileName = finding.file_name.replace(/^file:/, "");
     const findingKey = getFindingKey(finding);
@@ -631,6 +645,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
     }
   };
 
+  // [Rayna | Module 7] Sync rolled-back snapshot into graph state & linked local folder
   const handleLedgerRollback = async (entry: LedgerEntry): Promise<string> => {
     const currentGraph = graph;
     const repoRoot = currentGraph?.repo_root?.replace(/\\/g, "/").replace(/\/$/, "");
@@ -748,7 +763,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
           </button>
         </div>
 
-        {/* Upload Zone */}
+        {/* [Nishtha | Module 1] Repository Upload & Git Clone Zone */}
         <div className="upload-section">
           <div className="section-label">
             <span>Repository Ingestion</span>
@@ -936,7 +951,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
           )}
         </div>
 
-        {/* VIEW 1: ARCHITECTURE INTELLIGENCE */}
+        {/* [Nishtha | Module 2] VIEW 1: ARCHITECTURE INTELLIGENCE */}
         {experience === "explain" && (
           <div className="architecture-panel-wrapper">
             <ArchitectureView
@@ -948,7 +963,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
           </div>
         )}
 
-        {/* VIEW 2: DEBT TRIAGE */}
+        {/* [Prateek | Modules 3 & 5] VIEW 2: DEBT TRIAGE & RESOLUTION TRIGGER */}
         {experience === "debt" && (
           <div className="triage-section">
             <div className="section-label">
@@ -1286,6 +1301,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
           </div>
         )}
 
+        {/* [Nishtha | Module 2] Interactive Knowledge Graph Canvas */}
         {graph ? (
           <ArchitectureCanvas
             graphNodes={graph.nodes}
@@ -1381,7 +1397,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
           </div>
         )}
 
-        {/* Floating Resolution Guide */}
+        {/* [Prateek | Module 5] Floating Guided Resolution View */}
         {activeFinding && (
           <ResolutionView
             finding={activeFinding}
@@ -1415,7 +1431,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
           />
         )}
 
-        {/* Smart Ledger History Panel */}
+        {/* [Rayna | Module 7] Smart Ledger History & Rollback Panel */}
         <LedgerPanel
           open={ledgerOpen}
           onClose={() => setLedgerOpen(false)}
@@ -1424,12 +1440,12 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
           onRollback={handleLedgerRollback}
         />
 
-        {/* Multi-Model AI Router Hub */}
+        {/* [Prateek | Module 4] Multi-Model AI Router Hub */}
         <ModelRouterModal
           isOpen={routerOpen}
           onClose={() => setRouterOpen(false)}
         />
-        {/* Onboarding Guide Modal */}
+        {/* [Nishtha | Module 2] Onboarding Guide Modal & Codebase Q&A Drawer */}
         <OnboardingModal
           open={onboardingOpen}
           onClose={() => setOnboardingOpen(false)}
