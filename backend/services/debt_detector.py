@@ -1,11 +1,15 @@
 import ast
 import builtins
 import hashlib
+import importlib
 import json
+import keyword
 import os
 import re
+import sys
 from collections import defaultdict
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -116,6 +120,208 @@ SHADOWABLE_BUILTINS = {
 
 BUILTIN_NAMES = set(dir(builtins))
 
+WEAK_FUNCTION_PATTERNS = (
+    "foo",
+    "bar",
+    "baz",
+    "temp",
+    "tmp",
+    "dummy",
+    "test_fn",
+    "do_stuff",
+    "do_something",
+    "stuff",
+    "magic",
+)
+
+_EXACT_WEAK_NAMES = {
+    "foo", "bar", "baz", "temp", "tmp", "dummy", "stuff", "magic",
+    "do_stuff", "do_something", "test_fn", "func", "fn", "helper",
+}
+
+_PLACEHOLDER_TOKENS = {"foo", "baz", "tmp", "dummy", "stuff"}
+
+_DOCSTRING_STOPWORDS = {
+    "a", "an", "the", "to", "for", "of", "in", "on", "with", "from", "by", "as",
+    "at", "is", "are", "be", "was", "were", "and", "or", "that", "this", "it",
+    "into", "via", "using", "function", "method", "helper", "returns", "return",
+    "given", "input", "outputs", "output",
+}
+
+_GENERIC_NOUNS = {
+    "self", "cls", "args", "kwargs", "x", "y", "z", "i", "j", "k", "n", "v",
+    "val", "value", "tmp", "temp", "foo", "bar", "baz", "stuff", "dummy",
+    "res", "result", "ret", "out", "output", "item", "obj", "data",
+}
+
+_LOAD_CALLS = {"open", "read", "load", "loads", "fetch", "get", "find", "select", "query", "read_text"}
+_SAVE_CALLS = {"write", "save", "dump", "dumps", "insert", "update", "post", "send", "emit", "write_text"}
+_CALC_CALLS = {"sum", "len", "min", "max", "round", "abs", "mean", "avg"}
+_FORMAT_CALLS = {"format", "join", "strip", "split", "replace", "lower", "upper"}
+
+
+def _is_weak_function_name(name: str) -> bool:
+    if len(name) == 1 and not name.startswith("_"):
+        return True
+    base = re.sub(r"_*\d+$", "", name.strip("_").lower())
+    if base in _EXACT_WEAK_NAMES:
+        return True
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
+    if re.search(r"(?:^|_)(?:do_stuff|do_something|test_fn)(?:_|$|\d)", snake):
+        return True
+    tokens = [re.sub(r"\d+$", "", tok) for tok in re.findall(r"[a-z0-9]+", snake)]
+    return any(tok in _PLACEHOLDER_TOKENS for tok in tokens)
+
+
+def _call_tail(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return ""
+
+
+def _to_snake_identifier(raw: str) -> str:
+    cleaned = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw).lower()
+    cleaned = re.sub(r"[^a-z0-9_]+", "_", cleaned).strip("_")
+    cleaned = re.sub(r"_+", "_", cleaned)
+    if not cleaned or not cleaned[0].isalpha():
+        return ""
+    return cleaned
+
+
+def _docstring_candidate(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    doc = ast.get_docstring(fn_node) or ""
+    if not doc:
+        return ""
+    first_line = doc.strip().splitlines()[0]
+    words = [
+        w.lower()
+        for w in re.findall(r"[A-Za-z][A-Za-z0-9]*", first_line)
+        if w.lower() not in _DOCSTRING_STOPWORDS
+    ]
+    if not words:
+        return ""
+    return _to_snake_identifier("_".join(words[:4]))
+
+
+def _infer_function_verb(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    has_loop = False
+    has_math = False
+    has_bool_return = False
+    has_validation_raise = False
+    has_format_return = False
+    called_tails: set[str] = set()
+
+    for sub in ast.walk(fn_node):
+        if isinstance(sub, (ast.For, ast.AsyncFor, ast.ListComp, ast.DictComp, ast.SetComp)):
+            has_loop = True
+        elif isinstance(sub, ast.Call):
+            tail = _call_tail(sub.func).lower()
+            if tail:
+                called_tails.add(tail)
+        elif isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow)):
+            if not isinstance(sub.left, ast.Constant) and not isinstance(sub.right, ast.Constant):
+                has_math = True
+            elif isinstance(sub.right, ast.Constant) and isinstance(sub.right.value, (int, float)):
+                has_math = True
+        elif isinstance(sub, ast.Raise):
+            has_validation_raise = True
+        elif isinstance(sub, ast.Return) and sub.value is not None:
+            if isinstance(sub.value, ast.Constant) and isinstance(sub.value.value, bool):
+                has_bool_return = True
+            elif isinstance(sub.value, (ast.Compare, ast.BoolOp)):
+                has_bool_return = True
+            elif isinstance(sub.value, (ast.Dict, ast.JoinedStr)):
+                has_format_return = True
+
+    if called_tails & _LOAD_CALLS:
+        return "load"
+    if "parse" in called_tails:
+        return "parse"
+    if called_tails & _SAVE_CALLS:
+        return "save"
+    if has_validation_raise or (has_bool_return and not has_math):
+        return "validate"
+    if (called_tails & _CALC_CALLS) or has_math:
+        return "calculate"
+    if (called_tails & _FORMAT_CALLS) or has_format_return:
+        return "format"
+    if has_loop:
+        return "process"
+    return "handle"
+
+
+def _infer_function_noun(fn_node: ast.FunctionDef | ast.AsyncFunctionDef, has_loop: bool) -> str:
+    candidates: list[str] = []
+
+    for sub in ast.walk(fn_node):
+        if isinstance(sub, ast.Return) and sub.value is not None:
+            if isinstance(sub.value, ast.Name):
+                candidates.append(sub.value.id)
+            elif isinstance(sub.value, ast.Attribute):
+                candidates.append(sub.value.attr)
+            elif isinstance(sub.value, ast.Subscript) and isinstance(sub.value.value, ast.Name):
+                candidates.append(sub.value.value.id)
+
+    for arg in [*fn_node.args.args, *fn_node.args.kwonlyargs]:
+        if arg.arg not in ("self", "cls"):
+            candidates.append(arg.arg)
+
+    for sub in ast.walk(fn_node):
+        if isinstance(sub, ast.Assign):
+            for tgt in sub.targets:
+                if isinstance(tgt, ast.Name):
+                    candidates.append(tgt.id)
+        elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and isinstance(sub.func.value, ast.Name):
+            candidates.append(sub.func.value.id)
+
+    for raw in candidates:
+        snake = _to_snake_identifier(raw)
+        if snake and snake not in _GENERIC_NOUNS and not _is_weak_function_name(snake) and snake not in SHADOWABLE_BUILTINS:
+            return snake
+
+    if has_loop:
+        return "items"
+    non_self_params = [a.arg for a in [*fn_node.args.args, *fn_node.args.kwonlyargs] if a.arg not in ("self", "cls")]
+    return "input" if non_self_params else "record"
+
+
+def _ensure_unique_identifier(candidate: str, old_name: str, existing_names: set[str] | None = None) -> str:
+    blocked = set(existing_names or ()) - {old_name}
+    base = _to_snake_identifier(candidate)
+    if (
+        not base
+        or keyword.iskeyword(base)
+        or base in SHADOWABLE_BUILTINS
+        or _is_weak_function_name(base)
+        or base == old_name
+    ):
+        base = "process_record" if old_name != "process_record" else "execute_task"
+
+    name = base
+    suffix = 2
+    while name in blocked or name == old_name or keyword.iskeyword(name) or name in SHADOWABLE_BUILTINS:
+        name = f"{base}_{suffix}"
+        suffix += 1
+    return name
+
+
+def _suggest_descriptive_function_name(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    existing_names: set[str] | None = None,
+) -> str:
+    """Derive a general, PEP 8 snake_case function name from docstring or AST intent."""
+    doc_name = _docstring_candidate(fn_node)
+    if doc_name and not _is_weak_function_name(doc_name) and not keyword.iskeyword(doc_name) and doc_name != fn_node.name:
+        return _ensure_unique_identifier(doc_name, fn_node.name, existing_names)
+
+    verb = _infer_function_verb(fn_node)
+    has_loop = any(isinstance(sub, (ast.For, ast.AsyncFor, ast.ListComp, ast.DictComp, ast.SetComp)) for sub in ast.walk(fn_node))
+    noun = _infer_function_noun(fn_node, has_loop)
+    combined = noun if noun.startswith(f"{verb}_") else f"{verb}_{noun}"
+    return _ensure_unique_identifier(combined, fn_node.name, existing_names)
+
 
 def extract_code_evidence(source: str, lineno: int | None, end_lineno: int | None = None, context: int = 2) -> str:
     """Extract code evidence with surrounding context lines and an indicator on the offending line."""
@@ -216,6 +422,7 @@ class ASTCodeAuditor(ast.NodeVisitor):
         source_code: str,
         upstream_deps: list[str] | None = None,
         downstream_deps: list[str] | None = None,
+        external_callers: dict[str, list[str]] | None = None,
     ):
         self.file_path = file_path
         self.source_code = source_code
@@ -223,10 +430,12 @@ class ASTCodeAuditor(ast.NodeVisitor):
         self.findings: list[dict[str, Any]] = []
         self.upstream_deps = upstream_deps or []
         self.downstream_deps = downstream_deps or []
+        self.external_callers = external_callers or {}
 
         self.imported_names: set[str] = set()
         self.module_scope_names: set[str] = set()
         self.parent_map: dict[ast.AST, ast.AST] = {}
+        self._current_class: str | None = None
 
     def audit(self, tree: ast.AST):
         # Build parent map
@@ -264,25 +473,27 @@ class ASTCodeAuditor(ast.NodeVisitor):
         end_line: int | None = None,
         dependencies: list[str] | None = None,
         affected_files: list[str] | None = None,
+        extra: dict[str, Any] | None = None,
     ):
         code_ev = extract_code_evidence(self.source_code, line_number, end_line)
         aff_files = affected_files or ([self.file_path] + self.downstream_deps)
-        self.findings.append(
-            {
-                "file_name": self.file_path,
-                "title": title,
-                "description": description,
-                "severity": severity,
-                "category": category,
-                "line_number": line_number,
-                "suggested_fix": suggested_fix,
-                "root_cause": root_cause,
-                "code_evidence": code_ev,
-                "potential_impact": potential_impact,
-                "affected_files": aff_files,
-                "dependencies": dependencies or self.upstream_deps,
-            }
-        )
+        entry = {
+            "file_name": self.file_path,
+            "title": title,
+            "description": description,
+            "severity": severity,
+            "category": category,
+            "line_number": line_number,
+            "suggested_fix": suggested_fix,
+            "root_cause": root_cause,
+            "code_evidence": code_ev,
+            "potential_impact": potential_impact,
+            "affected_files": aff_files,
+            "dependencies": dependencies or self.upstream_deps,
+        }
+        if extra:
+            entry.update(extra)
+        self.findings.append(entry)
 
     def visit_Call(self, node: ast.Call):
         func_name = self._get_name(node.func)
@@ -685,18 +896,40 @@ class ASTCodeAuditor(ast.NodeVisitor):
             )
 
         # 9. Weak or non-descriptive naming
-        name_lower = node.name.lower()
-        weak_patterns = ("terrible", "bad", "foo", "bar", "baz", "temp", "tmp", "dummy", "test_fn", "do_stuff", "do_something", "stuff", "magic")
-        if any(w in name_lower for w in weak_patterns) or (len(node.name) == 1 and not node.name.startswith("_")):
+        if _is_weak_function_name(node.name):
+            qual_name = f"{self._current_class}.{node.name}" if self._current_class else node.name
+            ext_callers = sorted(
+                set(self.external_callers.get(qual_name, []))
+                | set(self.external_callers.get(node.name, []))
+            )
+            is_cross_file = len(ext_callers) > 0
+            better_name = _suggest_descriptive_function_name(
+                node,
+                existing_names=self.module_scope_names | self.imported_names,
+            )
+            scope_note = (
+                f" It is referenced across external file(s): {', '.join(ext_callers[:3])}, so renaming impacts multiple modules."
+                if is_cross_file
+                else " It is scoped to this file only."
+            )
             self.add_finding(
                 title=f"Weak or Non-Descriptive Naming in Function `{node.name}`",
-                description=f"Function `{node.name}` at line {node.lineno} uses non-descriptive, informal, or poor naming. Function names should clearly convey their purpose and responsibility.",
-                severity=Severity.LOW,
+                description=(
+                    f"Function `{node.name}` at line {node.lineno} uses non-descriptive, informal, or poor naming."
+                    f"{scope_note}"
+                ),
+                severity=Severity.MEDIUM if is_cross_file else Severity.LOW,
                 category="Code Quality",
                 line_number=node.lineno,
-                suggested_fix=f"Rename `{node.name}` to a descriptive, purposeful domain name following PEP 8 conventions.",
+                suggested_fix=f"Rename `{node.name}` to `{better_name}` following PEP 8 conventions.",
                 root_cause="Temporary or colloquial placeholder names left in place instead of meaningful domain vocabulary.",
-                potential_impact="Obscured intent during code reviews, prolonged developer onboarding, and maintenance defects.",
+                potential_impact=(
+                    "Cross-file API ambiguity and multi-file refactoring risk across callers."
+                    if is_cross_file
+                    else "Obscured intent during code reviews, prolonged developer onboarding, and maintenance defects."
+                ),
+                affected_files=([self.file_path] + ext_callers) if is_cross_file else [self.file_path],
+                extra={"proposed_name": better_name},
             )
 
         # 10. Unreachable code after return/raise
@@ -821,7 +1054,12 @@ class ASTCodeAuditor(ast.NodeVisitor):
                             potential_impact="Runtime `TypeError: takes 0 positional arguments but 1 was given` when invoked on an instance.",
                         )
 
-        self.generic_visit(node)
+        prev_class = self._current_class
+        self._current_class = node.name
+        try:
+            self.generic_visit(node)
+        finally:
+            self._current_class = prev_class
 
     def _get_name(self, node: ast.AST | None) -> str:
         if node is None:
@@ -910,6 +1148,93 @@ def detect_code_clones(
 # =====================================================================
 
 
+def _collect_external_function_callers(
+    payload: GraphPayload,
+    parsed_trees: dict[str, ast.AST],
+    upstream_adj: dict[str, set[str]],
+) -> dict[str, dict[str, set[str]]]:
+    """
+    Map target_file -> {func_or_qual_name -> set of external caller file paths}.
+    Uses both graph `calls` edges and cross-file AST import/call inspection.
+    """
+    external_callers: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+
+    node_info_by_id: dict[str, tuple[str, str]] = {}
+    for node in payload.nodes:
+        data = node.get("data") or {}
+        path = data.get("path") or ""
+        label = data.get("label") or ""
+        if path:
+            node_info_by_id[node["id"]] = (path, label)
+
+    # 1. Graph `calls` edges emitted by ast_parser
+    for edge in payload.edges:
+        kind = (edge.get("data") or {}).get("kind") or edge.get("label") or ""
+        if kind != "calls":
+            continue
+        src_info = node_info_by_id.get(edge.get("source", ""))
+        dst_info = node_info_by_id.get(edge.get("target", ""))
+        if not src_info or not dst_info:
+            continue
+        caller_path, _ = src_info
+        callee_path, callee_label = dst_info
+        if caller_path and callee_path and caller_path != callee_path and callee_label:
+            external_callers[callee_path][callee_label].add(caller_path)
+            external_callers[callee_path][callee_label.split(".")[-1]].add(caller_path)
+
+    # 2. Index defined function/method names and module stems per file
+    defined_funcs: dict[str, set[str]] = defaultdict(set)
+    module_to_file: dict[str, str] = {}
+    for fpath, tree in parsed_trees.items():
+        mod_rel = fpath[:-3] if fpath.endswith(".py") else fpath
+        if mod_rel.endswith("/__init__"):
+            mod_rel = mod_rel[: -len("/__init__")]
+        dotted = mod_rel.replace("/", ".")
+        module_to_file[dotted] = fpath
+        module_to_file.setdefault(Path(fpath).stem, fpath)
+
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                defined_funcs[fpath].add(node.name)
+
+    # 3. Inspect imports & calls in every other parsed file
+    for caller_path, caller_tree in parsed_trees.items():
+        imported_targets = set(upstream_adj.get(caller_path, set()))
+        imported_symbols_for: dict[str, set[str]] = defaultdict(set)
+        called_names: set[str] = set()
+
+        for node in ast.walk(caller_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    target = module_to_file.get(alias.name) or module_to_file.get(alias.name.split(".")[-1])
+                    if target and target != caller_path:
+                        imported_targets.add(target)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                target = module_to_file.get(node.module) or module_to_file.get(node.module.split(".")[-1])
+                if target and target != caller_path:
+                    imported_targets.add(target)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            imported_symbols_for[target].add(alias.name)
+            elif isinstance(node, ast.Call):
+                tail = _call_tail(node.func)
+                if tail:
+                    called_names.add(tail)
+
+        for target_file in imported_targets:
+            if target_file == caller_path:
+                continue
+            target_defs = defined_funcs.get(target_file, set())
+            for sym in imported_symbols_for.get(target_file, ()):
+                if sym in target_defs:
+                    external_callers[target_file][sym].add(caller_path)
+            for called in called_names:
+                if called in target_defs:
+                    external_callers[target_file][called].add(caller_path)
+
+    return external_callers
+
+
 def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
     payload = graph if isinstance(graph, GraphPayload) else GraphPayload.model_validate(graph)
     if not payload.nodes:
@@ -973,20 +1298,13 @@ def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
             }
         )
 
-    # 3. Run AST Static Code Auditor on all files
+    # 3. Parse Python ASTs once, detect external callers, and run AST Static Code Auditor
+    parsed_trees: dict[str, ast.AST] = {}
     for file_path, source in file_sources.items():
         if not source:
             continue
         try:
-            tree = ast.parse(source, filename=file_path)
-            auditor = ASTCodeAuditor(
-                file_path=file_path,
-                source_code=source,
-                upstream_deps=sorted(list(upstream_adj.get(file_path, set()))),
-                downstream_deps=sorted(list(downstream_adj.get(file_path, set()))),
-            )
-            auditor.audit(tree)
-            raw_findings.extend(auditor.findings)
+            parsed_trees[file_path] = ast.parse(source, filename=file_path)
         except SyntaxError as exc:
             all_downstream = sorted(list(downstream_adj.get(file_path, set())))
             raw_findings.append(
@@ -1005,6 +1323,24 @@ def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
                     "dependencies": [],
                 }
             )
+
+    external_callers_map = _collect_external_function_callers(payload, parsed_trees, upstream_adj)
+
+    for file_path, tree in parsed_trees.items():
+        source = file_sources[file_path]
+        file_ext_callers = {
+            fn_name: sorted(callers)
+            for fn_name, callers in external_callers_map.get(file_path, {}).items()
+        }
+        auditor = ASTCodeAuditor(
+            file_path=file_path,
+            source_code=source,
+            upstream_deps=sorted(list(upstream_adj.get(file_path, set()))),
+            downstream_deps=sorted(list(downstream_adj.get(file_path, set()))),
+            external_callers=file_ext_callers,
+        )
+        auditor.audit(tree)
+        raw_findings.extend(auditor.findings)
 
     # 4. Run Duplicated Code Clone Detector across the repository
     clone_findings = detect_code_clones(file_sources, downstream_adj, min_lines=5)
@@ -1099,7 +1435,7 @@ def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
         downstream = sorted(list(downstream_adj.get(file_path, set())))
 
         # Build proposed code fix
-        proposed_code = _generate_proposed_code(file_path, source, item)
+        proposed_code = _generate_proposed_code(file_path, source, item, file_sources=file_sources)
 
         # Build structured remediation plan for Medium and High
         structured_plan = None
@@ -1262,7 +1598,151 @@ def _build_structured_plan(
     )
 
 
-def _generate_proposed_code(file_path: str, source: str, item: dict[str, Any]) -> str:
+def _extract_module_exports_from_ast(tree: ast.AST) -> set[str]:
+    """Extract exported top-level symbol names from a parsed module without executing it."""
+    for stmt in getattr(tree, "body", []):
+        if isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "__all__" and isinstance(stmt.value, (ast.List, ast.Tuple, ast.Set)):
+                    return {
+                        elt.value
+                        for elt in stmt.value.elts
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    }
+
+    exports: set[str] = set()
+    for stmt in getattr(tree, "body", []):
+        if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not stmt.name.startswith("_"):
+                exports.add(stmt.name)
+        elif isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name) and not tgt.id.startswith("_"):
+                    exports.add(tgt.id)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            if not stmt.target.id.startswith("_"):
+                exports.add(stmt.target.id)
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for alias in stmt.names:
+                exported = alias.asname or alias.name.split(".")[0]
+                if exported != "*" and not exported.startswith("_"):
+                    exports.add(exported)
+    return exports
+
+
+def _resolve_repo_wildcard_target(
+    current_file: str,
+    raw_module: str,
+    file_sources: dict[str, str],
+) -> str | None:
+    """Resolve an absolute or relative wildcard import target to a file in file_sources."""
+    if not file_sources:
+        return None
+
+    dots = len(raw_module) - len(raw_module.lstrip("."))
+    mod_part = raw_module.lstrip(".")
+
+    candidates: list[str] = []
+    if dots:
+        base_dir = Path(current_file).parent
+        for _ in range(max(dots - 1, 0)):
+            base_dir = base_dir.parent
+        rel_mod = mod_part.replace(".", "/") if mod_part else ""
+        prefix = (base_dir / rel_mod).as_posix().lstrip("./") if rel_mod else base_dir.as_posix().lstrip("./")
+        if prefix and prefix != ".":
+            candidates.extend([f"{prefix}.py", f"{prefix}/__init__.py"])
+    else:
+        rel_mod = mod_part.replace(".", "/")
+        candidates.extend([f"{rel_mod}.py", f"{rel_mod}/__init__.py"])
+
+    for cand in candidates:
+        if cand in file_sources:
+            return cand
+
+    # Fallback: match relative path suffix when repo sits under src/ or a package root
+    for cand in candidates:
+        matches = [fp for fp in file_sources if fp == cand or fp.endswith(f"/{cand}")]
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def _resolve_wildcard_import_fix(
+    file_path: str,
+    source: str,
+    lines: list[str],
+    line_no: int,
+    file_sources: dict[str, str] | None = None,
+) -> str:
+    """Replace `from <module> import *` with explicit imports for stdlib or internal modules."""
+    line = lines[line_no - 1]
+    match = re.search(r"from\s+(\.*(?:[a-zA-Z0-9_\.]+)?)\s+import\s+\*", line)
+    if not match:
+        return ""
+    raw_module = match.group(1)
+    if not raw_module:
+        return ""
+
+    try:
+        tree = ast.parse(source, filename=file_path)
+    except SyntaxError:
+        return ""
+
+    exports: set[str] | None = None
+    target_file = _resolve_repo_wildcard_target(file_path, raw_module, file_sources or {})
+    if target_file and file_sources and target_file in file_sources:
+        try:
+            target_tree = ast.parse(file_sources[target_file], filename=target_file)
+            exports = _extract_module_exports_from_ast(target_tree)
+        except SyntaxError:
+            return ""
+    else:
+        top_pkg = raw_module.lstrip(".").split(".")[0]
+        if not raw_module.startswith(".") and top_pkg in sys.stdlib_module_names:
+            try:
+                mod = importlib.import_module(raw_module)
+                dunder_all = getattr(mod, "__all__", None)
+                if dunder_all is not None:
+                    exports = {name for name in dunder_all if isinstance(name, str)}
+                else:
+                    exports = {name for name in dir(mod) if not name.startswith("_")}
+            except Exception:
+                return ""
+
+    if exports is None:
+        return ""
+
+    locally_defined: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            locally_defined.add(node.name)
+        elif isinstance(node, ast.arg):
+            locally_defined.add(node.arg)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            locally_defined.add(node.id)
+
+    used_names = {
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
+    used_exports = sorted((used_names & exports) - locally_defined)
+
+    indent = re.match(r"^\s*", line).group(0)
+    newline = "\r\n" if "\r\n" in line else "\n"
+    if used_exports:
+        lines[line_no - 1] = f"{indent}from {raw_module} import {', '.join(used_exports)}{newline}"
+    else:
+        lines[line_no - 1] = ""
+    return "".join(lines)
+
+
+def _generate_proposed_code(
+    file_path: str,
+    source: str,
+    item: dict[str, Any],
+    file_sources: dict[str, str] | None = None,
+) -> str:
     """Generate the exact proposed full-file code with problem-specific fixes applied."""
     if not source:
         return f"# Proposed fix for {item['title']}\n# {item['suggested_fix']}\n"
@@ -1294,42 +1774,43 @@ def _generate_proposed_code(file_path: str, source: str, item: dict[str, Any]) -
         if replaced:
             return "".join(new_lines)
 
-    # 2. Wildcard import: replace the math wildcard with only the math symbols
-    # referenced by this file. Other modules need export analysis before they can
-    # be changed safely, so leave them without an automatic patch.
+    # 2. Wildcard import: replace `from <mod> import *` for any stdlib or internal repo module
     if "Wildcard Import" in title and line_no and 1 <= line_no <= len(lines):
-        line = lines[line_no - 1]
-        match = re.search(r"from\s+([a-zA-Z0-9_\.]+)\s+import\s+\*", line)
-        if not match or match.group(1) != "math":
-            return ""
-        try:
-            import math
-            tree = ast.parse(source, filename=file_path)
-        except (SyntaxError, ImportError):
-            return ""
-        math_exports = {name for name in dir(math) if not name.startswith("_")}
-        used_math_names = sorted({
-            node.id for node in ast.walk(tree)
-            if isinstance(node, ast.Name)
-            and isinstance(node.ctx, ast.Load)
-            and node.id in math_exports
-        })
-        if used_math_names:
-            newline = "\r\n" if "\r\n" in line else "\n"
-            lines[line_no - 1] = f"from math import {', '.join(used_math_names)}{newline}"
-        else:
-            lines[line_no - 1] = ""
-        return "".join(lines)
+        return _resolve_wildcard_import_fix(file_path, source, lines, line_no, file_sources=file_sources)
 
-    # 3. Weak or Non-Descriptive Naming: rename function cleanly while keeping body
+    # 3. Weak or Non-Descriptive Naming: rename function using AST intent/docstring
     if "Weak or Non-Descriptive Naming" in title and line_no and 1 <= line_no <= len(lines):
         line = lines[line_no - 1]
-        match = re.search(r"def\s+([a-zA-Z0-9_]+)\s*\(", line)
+        match = re.search(r"(?:async\s+)?def\s+([a-zA-Z0-9_]+)\s*\(", line)
         if match:
             old_name = match.group(1)
-            better_name = "calculate_metric" if "terrible" in old_name else ("process_data" if "bad" in old_name else f"run_{old_name}")
+            better_name = item.get("proposed_name") or ""
+            if not better_name:
+                try:
+                    tree = ast.parse(source, filename=file_path)
+                    existing = {
+                        n.id for n in ast.walk(tree) if isinstance(n, ast.Name)
+                    } | {
+                        n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                    }
+                    fn_node = next(
+                        (
+                            n for n in ast.walk(tree)
+                            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                            and n.name == old_name
+                            and n.lineno == line_no
+                        ),
+                        None,
+                    )
+                    if fn_node is not None:
+                        better_name = _suggest_descriptive_function_name(fn_node, existing_names=existing)
+                except SyntaxError:
+                    better_name = ""
+            if not better_name:
+                better_name = _ensure_unique_identifier(f"process_{old_name}", old_name)
+
             lines[line_no - 1] = re.sub(
-                rf"(\bdef\s+){re.escape(old_name)}(?=\s*\()",
+                rf"(\b(?:async\s+)?def\s+){re.escape(old_name)}(?=\s*\()",
                 rf"\g<1>{better_name}",
                 line,
                 count=1,

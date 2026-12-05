@@ -524,10 +524,10 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
     const findingKey = getFindingKey(finding);
     const originalCode = graph?.file_map?.[cleanFileName];
     const proposedCode = finding.proposed_code || finding.structured_plan?.proposed_code || "";
-    const renameFrom = finding.title.match(/Function [`']?([A-Za-z_]\w*)/)?.[1];
-    const renameTo = proposedCode.match(/^\s*def\s+([A-Za-z_]\w*)\s*\(/m)?.[1];
+    const renameFrom = finding.title?.match(/Function [`']?([A-Za-z_]\w*)/)?.[1];
+    const renameTo = proposedCode.match(/^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/m)?.[1];
     const isFunctionRename = Boolean(
-      finding.title.includes("Weak or Non-Descriptive Naming") && renameFrom && renameTo && renameFrom !== renameTo
+      finding.title?.includes("Weak or Non-Descriptive Naming") && renameFrom && renameTo && renameFrom !== renameTo
     );
     setAutoSolveFeedback(null);
     setRepairNotice(null);

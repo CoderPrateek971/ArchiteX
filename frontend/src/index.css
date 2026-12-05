@@ -4898,3 +4898,72 @@ html, body, #root {
     min-height: 420px;
   }
 }
+
+
+.graph-canvas-shell {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.graph-filter-toolbar {
+  position: absolute;
+  z-index: 12;
+  top: 60px;
+  left: 16px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-width: calc(100% - 32px);
+  padding: 6px 8px;
+  border: 1px solid var(--border-medium);
+  border-radius: var(--radius-lg);
+  background: var(--bg-glass);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+  backdrop-filter: blur(12px);
+}
+
+.graph-filter-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 4px;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.graph-filter-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-full);
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  font: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.graph-filter-button:hover {
+  border-color: var(--border-active);
+}
+
+.graph-filter-button.active {
+  border-color: var(--border-active);
+  color: var(--cyan-500);
+  background: var(--cyan-bg);
+}
+
+.graph-filter-count {
+  opacity: 0.75;
+  font-family: var(--font-mono);
+  font-size: 9px;
+}
