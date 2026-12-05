@@ -27,7 +27,7 @@ const KIND_CONFIG: Record<
   module: {
     icon: Package,
     borderLeft: "var(--text-muted)",
-    chipBg: "rgba(255, 255, 255, 0.08)",
+    chipBg: "var(--graph-chip-muted-bg)",
     chipColor: "var(--text-secondary)",
   },
 };

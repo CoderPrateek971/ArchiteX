@@ -16,6 +16,7 @@ import type { CodebaseQnAResponse, GraphPayload } from "../lib/types";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 
 type Props = {
+  theme: "dark" | "light";
   open: boolean;
   onClose: () => void;
   graph: GraphPayload | null;
@@ -32,6 +33,7 @@ const QUICK_PROMPTS = [
 ];
 
 export default function CodebaseChatDrawer({
+  theme,
   open,
   onClose,
   graph,
@@ -128,7 +130,7 @@ export default function CodebaseChatDrawer({
   if (!open) return null;
 
   return createPortal((
-    <div className="chat-drawer-backdrop" onClick={onClose}>
+    <div className={`chat-drawer-backdrop ${theme === "light" ? "theme-light" : ""}`} onClick={onClose}>
       <div className="chat-drawer" onClick={(e) => e.stopPropagation()}>
         {/* Drawer Header */}
         <div className="chat-drawer-header">

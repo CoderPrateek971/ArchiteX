@@ -1450,6 +1450,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
 
         {/* Codebase Q&A Intelligence Drawer */}
         <CodebaseChatDrawer
+          theme={theme}
           open={chatOpen}
           onClose={() => setChatOpen(false)}
           graph={graph}

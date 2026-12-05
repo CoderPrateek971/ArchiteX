@@ -58,18 +58,18 @@ function FlowCanvas({ graphNodes, graphEdges, selectedPath, onSelectNode }: Prop
         const isCall = kind.includes("call");
         const isInherits = kind.includes("inherit");
 
-        let strokeColor = "#475569";
-        let arrowColor = "#64748b";
+        let strokeColor = "var(--graph-edge)";
+        let arrowColor = "var(--graph-edge)";
 
         if (isImport) {
-          strokeColor = "#22d3ee";
-          arrowColor = "#22d3ee";
+          strokeColor = "var(--graph-import)";
+          arrowColor = "var(--graph-import)";
         } else if (isCall) {
-          strokeColor = "#34d399";
-          arrowColor = "#34d399";
+          strokeColor = "var(--graph-call)";
+          arrowColor = "var(--graph-call)";
         } else if (isInherits) {
-          strokeColor = "#a78bfa";
-          arrowColor = "#a78bfa";
+          strokeColor = "var(--graph-inherit)";
+          arrowColor = "var(--graph-inherit)";
         }
 
         return {
@@ -83,8 +83,8 @@ function FlowCanvas({ graphNodes, graphEdges, selectedPath, onSelectNode }: Prop
             stroke: strokeColor,
             strokeWidth: isImport || isCall || isInherits ? 1.6 : 1.2,
           },
-          labelStyle: { fill: "#94a3b8", fontSize: 10, fontFamily: "var(--font-mono)" },
-          labelBgStyle: { fill: "#07090e", fillOpacity: 0.85 },
+          labelStyle: { fill: "var(--graph-label)", fontSize: 10, fontFamily: "var(--font-mono)" },
+          labelBgStyle: { fill: "var(--graph-bg)", fillOpacity: 0.92 },
         };
       }),
     [graphEdges]
@@ -116,21 +116,21 @@ function FlowCanvas({ graphNodes, graphEdges, selectedPath, onSelectNode }: Prop
       maxZoom={1.8}
       proOptions={{ hideAttribution: true }}
     >
-      <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="#1e293b" />
+      <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="var(--graph-dot)" />
       <MiniMap
         pannable
         zoomable
-        maskColor="rgba(5, 7, 12, 0.75)"
-        nodeColor="#334155"
+        maskColor="var(--graph-mask)"
+        nodeColor="var(--graph-edge)"
         style={{
-          backgroundColor: "#0b0f19",
-          border: "1px solid rgba(255, 255, 255, 0.1)",
+          backgroundColor: "var(--bg-sidebar)",
+          border: "1px solid var(--graph-control-border)",
           borderRadius: 10,
         }}
       />
       <Controls
         style={{
-          border: "1px solid rgba(255, 255, 255, 0.1)",
+          border: "1px solid var(--graph-control-border)",
           borderRadius: 8,
           overflow: "hidden",
         }}
