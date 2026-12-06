@@ -2,6 +2,7 @@ import ast
 import io
 import logging
 import os
+import re
 import tokenize
 from pathlib import Path
 from typing import Any, Optional
@@ -37,6 +38,7 @@ class RepairApplyRequest(BaseModel):
     approval: bool = Field(False, description="Explicit human or system approval to apply this automatic repair")
     original_code_hash: Optional[str] = Field(None, description="SHA-256 hash of original file code for concurrency check")
     expected_original_code: Optional[str] = Field(None, description="Exact expected original code for concurrency verification")
+    line_number: Optional[int] = Field(None, description="Finding line used to identify the function or class being repaired")
     rename_symbol_from: Optional[str] = Field(None, description="Function identifier to rename throughout the Python workspace")
     rename_symbol_to: Optional[str] = Field(None, description="Replacement function identifier")
 
@@ -81,6 +83,68 @@ def _failure_result(
     )
 
 
+def _repair_scope(source: str, title: Optional[str], line_number: Optional[int]) -> tuple[int, int, str] | None:
+    """Return the AST span and identity for the class/function a finding targets."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    candidates: list[ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef] = [
+        node for node in ast.walk(tree)
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and getattr(node, "end_lineno", None)
+    ]
+    title_text = title or ""
+    match = re.search(r"Public (Function|Class) [`']?([A-Za-z_]\w*)", title_text)
+    if match:
+        kind, name = match.group(1).lower(), match.group(2)
+        candidates = [node for node in candidates if node.name == name and (isinstance(node, ast.ClassDef) == (kind == "class"))]
+    elif line_number:
+        containing = [node for node in candidates if node.lineno <= line_number <= node.end_lineno]
+        functions = [node for node in containing if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        candidates = functions or containing
+    else:
+        candidates = []
+    if not candidates:
+        return None
+    chosen = min(candidates, key=lambda node: abs(node.lineno - (line_number or node.lineno)))
+    start = min([chosen.lineno, *(decorator.lineno for decorator in chosen.decorator_list)]) - 1
+    end = chosen.end_lineno
+    return start, end, chosen.name
+
+
+def _merge_repair_into_current(
+    expected: str,
+    proposed: str,
+    current: str,
+    title: Optional[str],
+    line_number: Optional[int],
+) -> str:
+    """Merge a generated repair into newer code when its target scope is untouched."""
+    if _normalize_code(expected) == _normalize_code(current):
+        return proposed
+    expected_scope = _repair_scope(expected, title, line_number)
+    proposed_scope = _repair_scope(proposed, title, line_number)
+    current_scope = _repair_scope(current, title, line_number)
+    if not (expected_scope and proposed_scope and current_scope):
+        raise ValueError("The changed code overlaps the repair target; review the current file before applying this fix.")
+    if not (expected_scope[2] == proposed_scope[2] == current_scope[2]):
+        raise ValueError("The target function or class could not be matched safely in the current file.")
+    expected_lines = expected.splitlines(keepends=True)
+    proposed_lines = proposed.splitlines(keepends=True)
+    current_lines = current.splitlines(keepends=True)
+    base_region = "".join(expected_lines[expected_scope[0]:expected_scope[1]])
+    current_region = "".join(current_lines[current_scope[0]:current_scope[1]])
+    if _normalize_code(base_region) != _normalize_code(current_region):
+        raise ValueError(
+            f"The target function or class `{current_scope[2]}` changed since analysis. "
+            "Review it before applying the fix. Unrelated edits are preserved."
+        )
+    replacement = proposed_lines[proposed_scope[0]:proposed_scope[1]]
+    merged = current_lines[:current_scope[0]] + replacement + current_lines[current_scope[1]:]
+    return "".join(merged)
+
+
 def _rename_identifier_tokens(source: str, old_name: str, new_name: str) -> str:
     """Rename Python NAME tokens while leaving comments and string literals untouched."""
     lines = source.splitlines(keepends=True)
@@ -103,6 +167,7 @@ def _apply_workspace_rename(
     old_name: str,
     new_name: str,
     expected_original_code: Optional[str],
+    line_number: Optional[int],
     severity: str,
     issue_title: Optional[str] = None,
     issue_description: Optional[str] = None,
@@ -135,7 +200,18 @@ def _apply_workspace_rename(
     if not primary_found:
         raise ValueError(f"Function `{old_name}` was not found in {primary_path.relative_to(root)}.")
     if expected_original_code is not None and _normalize_code(originals[primary_path]) != _normalize_code(expected_original_code):
-        raise ValueError("The target file changed since analysis. Rename aborted to protect newer edits.")
+        expected_scope = _repair_scope(expected_original_code, issue_title, line_number)
+        current_scope = _repair_scope(originals[primary_path], issue_title, line_number)
+        if not expected_scope or not current_scope:
+            raise ValueError("Could not safely identify the function being renamed. Rename aborted to protect newer edits.")
+        expected_lines = expected_original_code.splitlines(keepends=True)
+        current_lines = originals[primary_path].splitlines(keepends=True)
+        if (
+            expected_scope[2] != current_scope[2]
+            or _normalize_code("".join(expected_lines[expected_scope[0]:expected_scope[1]]))
+            != _normalize_code("".join(current_lines[current_scope[0]:current_scope[1]]))
+        ):
+            raise ValueError(f"The target function `{expected_scope[2]}` changed since analysis. Rename aborted; unrelated edits are preserved.")
 
     for path, code in changes.items():
         try:
@@ -245,6 +321,7 @@ def apply_automatic_repair(
     approval: bool = False,
     original_code_hash: Optional[str] = None,
     expected_original_code: Optional[str] = None,
+    line_number: Optional[int] = None,
     rename_symbol_from: Optional[str] = None,
     rename_symbol_to: Optional[str] = None,
     issue_title: Optional[str] = None,
@@ -328,6 +405,7 @@ def apply_automatic_repair(
                 old_name=rename_symbol_from,
                 new_name=rename_symbol_to,
                 expected_original_code=expected_original_code,
+                line_number=line_number,
                 severity=severity,
                 issue_title=issue_title,
                 issue_description=issue_description,
@@ -355,11 +433,16 @@ def apply_automatic_repair(
             )
 
     if expected_original_code is not None:
-        if _normalize_code(original_code) != _normalize_code(expected_original_code):
-            return _failure_result(
-                issue_id, clean_path, severity, "CONFLICT",
-                "Concurrency conflict: Current file contents differ from expected base code. Repair aborted.",
+        try:
+            proposed_code = _merge_repair_into_current(
+                expected_original_code,
+                proposed_code,
+                original_code,
+                issue_title,
+                line_number,
             )
+        except ValueError as exc:
+            return _failure_result(issue_id, clean_path, severity, "CONFLICT", str(exc))
 
     # 6. Pre-flight static Python AST validation
     try:
@@ -488,6 +571,7 @@ def apply_automatic_repair(
         explanation=f"Automatic repair for issue {issue_id} successfully applied, validated, and recorded in Smart Ledger (Change #{entry.id}).",
         change_id=entry.id,
         details=val_result.details,
+        updated_files={rel_file: proposed_code},
     )
 
 
@@ -505,6 +589,7 @@ def apply_repair_request(request: RepairApplyRequest) -> RepairApplyResult:
         approval=request.approval,
         original_code_hash=request.original_code_hash,
         expected_original_code=request.expected_original_code,
+        line_number=request.line_number,
         rename_symbol_from=request.rename_symbol_from,
         rename_symbol_to=request.rename_symbol_to,
     )

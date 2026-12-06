@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import time
+import urllib.request
 from collections import defaultdict
 from enum import Enum
 from typing import Any, Optional
@@ -56,19 +57,65 @@ load_dotenv(dotenv_path=ENV_FILE)
 logger = logging.getLogger(__name__)
 
 
+def get_ollama_api_base() -> str:
+    base = os.getenv("OLLAMA_API_BASE", "").strip() or "http://localhost:11434"
+    return base.rstrip("/")
+
+
+def _probe_ollama_models(api_base: Optional[str] = None, timeout: float = 1.5) -> list[str]:
+    """Return installed local Ollama model names if the Ollama daemon is reachable."""
+    base = (api_base or get_ollama_api_base()).rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{base}/api/tags", timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        models = payload.get("models") or []
+        return [str(m["name"]) for m in models if isinstance(m, dict) and m.get("name")]
+    except Exception:
+        return []
+
+
+def is_ollama_configured() -> bool:
+    enabled = os.getenv("OLLAMA_ENABLED", "").strip().lower()
+    if enabled in ("false", "0", "no"):
+        return False
+    if os.getenv("OLLAMA_API_BASE", "").strip() or os.getenv("OLLAMA_MODEL", "").strip():
+        return True
+    return len(_probe_ollama_models()) > 0
+
+
+def get_ollama_model() -> str:
+    configured = os.getenv("OLLAMA_MODEL", "").strip()
+    if configured:
+        return configured if configured.startswith("ollama/") else f"ollama/{configured}"
+    installed = _probe_ollama_models()
+    if installed:
+        for preferred in installed:
+            low = preferred.lower()
+            if any(tok in low for tok in ("coder", "qwen", "llama", "deepseek", "mistral")):
+                return f"ollama/{preferred}"
+        return f"ollama/{installed[0]}"
+    return "ollama/qwen2.5-coder:7b"
+
+
 def get_llm_connection_status() -> dict[str, Any]:
     gemini_configured = is_key_configured("GEMINI_API_KEY")
     openai_configured = is_key_configured("OPENAI_API_KEY")
+    ollama_configured = is_ollama_configured()
+    ollama_model = get_ollama_model()
     model = get_codebase_qa_model()
     provider = "gemini" if model.startswith("gemini/") and gemini_configured else (
-        "openai" if model.startswith("gpt-") and openai_configured else "none"
+        "openai" if model.startswith("gpt-") and openai_configured else (
+            "ollama" if model.startswith("ollama/") and ollama_configured else "none"
+        )
     )
     return {
-        "connected": provider != "none" and LITELLM_AVAILABLE,
+        "connected": (provider != "none" or ollama_configured) and LITELLM_AVAILABLE,
         "primary_model": model,
-        "fallback_model": "architex-local-engine",
+        "fallback_model": ollama_model if ollama_configured else "architex-local-engine",
         "has_gemini_key": gemini_configured,
         "has_openai_key": openai_configured,
+        "has_ollama": ollama_configured,
+        "ollama_model": ollama_model,
         "active_provider": provider,
     }
 
@@ -100,6 +147,8 @@ def get_codebase_qa_model() -> str:
         return primary
     if is_key_configured("GEMINI_API_KEY"):
         return "gemini/gemini-3.8-flash"
+    if is_ollama_configured():
+        return get_ollama_model()
     return primary or "architex-local-engine"
 
 
@@ -327,6 +376,24 @@ MODEL_CATALOG_DEFS = [
         "env_key": "OPENROUTER_API_KEY",
     },
     {
+        "id": "ollama/qwen2.5-coder:7b",
+        "name": "Ollama Local Model",
+        "provider": "Ollama",
+        "cost_input_per_m": 0.0,
+        "cost_output_per_m": 0.0,
+        "avg_latency_ms": 900,
+        "quality_rating": 89.0,
+        "context_window": 32768,
+        "specializations": [
+            TaskType.CODE_REMEDIATION,
+            TaskType.ARCHITECTURE,
+            TaskType.QUICK_FIX,
+            TaskType.EXPLANATION,
+            TaskType.GENERAL,
+        ],
+        "env_key": "OLLAMA_API_BASE",
+    },
+    {
         "id": "architex-local-engine",
         "name": "ArchiteX Deterministic AST Engine",
         "provider": "Local Offline",
@@ -355,8 +422,12 @@ def is_key_configured(env_key: Optional[str]) -> bool:
 def get_model_profiles() -> list[ModelProfile]:
     profiles = []
     for d in MODEL_CATALOG_DEFS:
-        mid = d["id"]
-        is_conf = is_key_configured(d["env_key"])
+        if d["provider"] == "Ollama":
+            mid = get_ollama_model()
+            is_conf = is_ollama_configured()
+        else:
+            mid = d["id"]
+            is_conf = is_key_configured(d["env_key"])
         status = HEALTH_TRACKER.get_status(mid) if is_conf else ModelHealthStatus.UNAVAILABLE
         profiles.append(
             ModelProfile(
@@ -490,11 +561,14 @@ def route_and_generate(
         primary_model = override_model
         fallback_chain = [override_model]
         if override_model.startswith("gemini/") and is_key_configured("GEMINI_API_KEY"):
-            # Try distinct Gemini models before dropping to the local AST answer.
-            # Avoid retrying the configured model as its own fallback.
+            # Try distinct Gemini models before falling back to local Ollama and AST engine.
             for gemini_fallback in ("gemini/gemini-3.8-flash", "gemini/gemini-3.6-flash"):
                 if gemini_fallback not in fallback_chain:
                     fallback_chain.append(gemini_fallback)
+        if not override_model.startswith("ollama/") and is_ollama_configured():
+            ollama_model = get_ollama_model()
+            if ollama_model not in fallback_chain:
+                fallback_chain.append(ollama_model)
         fallback_chain.append("architex-local-engine")
     else:
         primary_model, fallback_chain = select_best_model(detected_task, strategy)
@@ -532,12 +606,14 @@ def route_and_generate(
             kwargs: dict[str, Any] = {
                 "model": candidate,
                 "messages": messages,
-                "timeout": 30,
+                "timeout": 45 if candidate.startswith("ollama/") else 30,
                 # Handle retries ourselves so 429 quota errors immediately
                 # move to another model instead of repeating the same request.
                 "num_retries": 0,
             }
-            if json_mode:
+            if candidate.startswith("ollama/"):
+                kwargs["api_base"] = get_ollama_api_base()
+            if json_mode and not candidate.startswith("ollama/"):
                 kwargs["response_format"] = {"type": "json_object"}
 
             for attempt in range(2):
@@ -560,10 +636,13 @@ def route_and_generate(
             HEALTH_TRACKER.record_success(candidate, latency_ms)
 
             # Match provider name
-            for m in MODEL_CATALOG_DEFS:
-                if m["id"] == candidate:
-                    provider_name = m["provider"]
-                    break
+            if candidate.startswith("ollama/"):
+                provider_name = "Ollama"
+            else:
+                for m in MODEL_CATALOG_DEFS:
+                    if m["id"] == candidate:
+                        provider_name = m["provider"]
+                        break
 
             if idx > 0:
                 fallback_used = True
@@ -573,21 +652,27 @@ def route_and_generate(
         except (RateLimitError, APIConnectionError, ServiceUnavailableError, Timeout, APIError, NotFoundError) as exc:
             err_msg = type(exc).__name__
             is_rl = isinstance(exc, RateLimitError) or "429" in str(exc)
+            provider_label = (
+                "Ollama" if candidate.startswith("ollama/")
+                else ("Gemini" if candidate.startswith("gemini/")
+                else ("OpenAI" if candidate.startswith("gpt-")
+                else ("Anthropic" if candidate.startswith("claude-") else "AI provider")))
+            )
             logger.warning("Model %s failed (%s). Triggering circuit breaker and trying next fallback.", candidate, err_msg)
             HEALTH_TRACKER.record_failure(candidate, str(exc), is_rate_limit=is_rl)
             fallback_used = True
             if isinstance(exc, ServiceUnavailableError):
-                fallback_reason = f"Gemini is temporarily unavailable for `{candidate}` (503). Retry in a moment."
+                fallback_reason = f"{provider_label} is temporarily unavailable for `{candidate}` (503). Retry in a moment."
             elif isinstance(exc, RateLimitError) or is_rl:
-                fallback_reason = f"Gemini rate limit reached for `{candidate}`. Wait briefly, then retry."
+                fallback_reason = f"{provider_label} rate limit reached for `{candidate}`. Wait briefly, then retry."
             elif isinstance(exc, AuthenticationError):
-                fallback_reason = "Gemini rejected the API key. Check GEMINI_API_KEY in backend/.env."
+                fallback_reason = f"{provider_label} rejected the API key for `{candidate}`."
             elif isinstance(exc, NotFoundError):
-                fallback_reason = f"Gemini does not recognize model `{candidate}`. Check the model ID in backend/.env."
+                fallback_reason = f"{provider_label} does not recognize model `{candidate}`."
             elif isinstance(exc, APIConnectionError) or isinstance(exc, Timeout):
-                fallback_reason = "Could not connect to Gemini. Check the network connection and retry."
+                fallback_reason = f"Could not connect to {provider_label} for `{candidate}`."
             else:
-                fallback_reason = f"Gemini request failed for `{candidate}` ({err_msg})."
+                fallback_reason = f"{provider_label} request failed for `{candidate}` ({err_msg})."
             continue
         except Exception as exc:
             raw_error = str(exc).strip() or type(exc).__name__
@@ -597,7 +682,7 @@ def route_and_generate(
             raw_error = raw_error[:240]
             logger.warning("Model %s failed unexpectedly (%s): %s", candidate, type(exc).__name__, raw_error)
             HEALTH_TRACKER.record_failure(candidate, raw_error)
-            fallback_reason = f"Gemini request failed for `{candidate}`: {raw_error}"
+            fallback_reason = f"Request failed for `{candidate}`: {raw_error}"
             fallback_used = True
             continue
 

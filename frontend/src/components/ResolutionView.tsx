@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Check,
   X,
@@ -13,8 +13,9 @@ import {
   Play,
   ShieldAlert,
   ChevronRight,
+  Loader2,
 } from "lucide-react";
-import { errorMessage, logLedgerChange } from "../lib/api";
+import { errorMessage, generateAiGuidedFix, logLedgerChange } from "../lib/api";
 import type {
   DebtFinding,
   GuidedRepairPlan,
@@ -76,41 +77,29 @@ export default function ResolutionView({ finding, onResolved, onClose, workspace
       status: "pending",
     },
   ];
-  const repairSteps = plannedSteps
-    .filter((step) => step.action_type !== "TEST_VALIDATION")
-    .map((step, index) => ({
-      ...step,
-      order: index + 1,
-      phase_name: step.phase_name.replace(/^(Order|Step)\s+\d+:\s*/i, ""),
-    }));
-  const steps: RepairStep[] = repairSteps.length > 0 ? repairSteps : [{
-    order: 1,
-    file_path: cleanFilePath,
-    phase_name: "Review resolution",
-    action_type: "CONTRACT_VERIFICATION",
-    action_title: "Review the proposed resolution",
-    description: finding.suggested_fix || finding.description,
-    proposed_code: "",
-    diff_summary: "Review the proposed resolution",
-    reasoning: "Confirm that the resolution addresses the reported issue.",
-    potential_risks: "",
-    status: "pending",
-  }];
+  const baseSteps: RepairStep[] = plannedSteps.map((step, index) => ({
+    ...step,
+    order: index + 1,
+    phase_name: step.phase_name.replace(/^(Order|Step)\s+\d+:\s*/i, ""),
+  }));
 
   const [activeStepIndex, setActiveStepIndex] = useState(0);
   const [appliedSteps, setAppliedSteps] = useState<Record<number, boolean>>({});
-  const [stepCodes, setStepCodes] = useState<Record<number, string>>(() => {
-    const initial: Record<number, string> = {};
-    steps.forEach((s) => {
-      initial[s.order] = s.proposed_code || finding.proposed_code || "";
-    });
-    return initial;
-  });
+  const [loadingAiGuide, setLoadingAiGuide] = useState(false);
+  const [aiGuide, setAiGuide] = useState<{
+    model: string;
+    explanation: string;
+    lineRange?: string;
+    steps: RepairStep[];
+  } | null>(null);
+  const [aiFallbackNote, setAiFallbackNote] = useState<string | null>(null);
+
+  const steps: RepairStep[] = aiGuide?.steps.length ? aiGuide.steps : baseSteps;
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  // Custom code input toggle
+  // Custom resolution notes / optional upload toggle
   const [showCustomInput, setShowCustomInput] = useState(false);
   const [customNotes, setCustomNotes] = useState("");
   const [customFileContent, setCustomFileContent] = useState<string | null>(null);
@@ -118,19 +107,83 @@ export default function ResolutionView({ finding, onResolved, onClose, workspace
 
   const currentStep = steps[activeStepIndex] || steps[0];
 
-  const handleApplyStep = (step: RepairStep) => {
-    // Contract checks and downstream impact reviews are human review steps.
-    // Their generated notes are not file contents and must never be written.
-    if (step.action_type !== "CORE_REMEDIATION") {
-      setAppliedSteps((prev) => ({ ...prev, [step.order]: true }));
-      setFeedback(`Review complete for ${step.file_path}; no file was changed.`);
-      return;
-    }
+  useEffect(() => {
+    setActiveStepIndex(0);
+    setAppliedSteps({});
+    setAiGuide(null);
+    setAiFallbackNote(null);
 
+    const coreStep = baseSteps.find((s) => s.action_type === "CORE_REMEDIATION") || baseSteps[0];
+    const baseSource = sourceFiles?.[cleanFilePath] || coreStep?.proposed_code || finding.proposed_code || "";
+    if (!baseSource.trim()) return;
+
+    let cancelled = false;
+    setLoadingAiGuide(true);
+
+    void generateAiGuidedFix({
+      file_path: cleanFilePath,
+      issue_title: finding.title || finding.description,
+      issue_description: finding.description,
+      root_cause: finding.root_cause || "",
+      suggested_fix: finding.suggested_fix || "",
+      line_number: finding.line_number ?? null,
+      source_code: baseSource,
+      downstream_files: (guidedPlan?.downstream_impacts || []).map((d) => d.file_path),
+      instruction_mode: true,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        if (res.success && res.instructions && res.instructions.length > 0) {
+          const total = res.instructions.length;
+          const mappedSteps: RepairStep[] = res.instructions.map((item, idx) => ({
+            order: idx + 1,
+            file_path: cleanFilePath,
+            phase_name: item.phase || `Step ${idx + 1}`,
+            action_type:
+              idx === 0
+                ? "CONTRACT_VERIFICATION"
+                : idx === total - 1
+                  ? "TEST_VALIDATION"
+                  : "CORE_REMEDIATION",
+            action_title: item.title,
+            description: item.instruction,
+            proposed_code: "",
+            diff_summary: item.title,
+            reasoning: item.reason || "Maintains existing function contracts and caller expectations.",
+            potential_risks: item.risk || "Verify boundary inputs and downstream callers after applying.",
+            status: "pending",
+          }));
+          setAiGuide({
+            model: res.model_used || "Ollama",
+            explanation: res.explanation,
+            lineRange: res.target_line_range || undefined,
+            steps: mappedSteps,
+          });
+        } else {
+          setAiFallbackNote(res.error || "Using structured deterministic step-by-step guide.");
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAiFallbackNote("Using structured deterministic step-by-step guide (could not reach guide endpoint).");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingAiGuide(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [finding]);
+
+  const handleApplyStep = (step: RepairStep) => {
     setAppliedSteps((prev) => ({ ...prev, [step.order]: true }));
-    setFeedback(`Step ${step.order} staged. It will be saved with one rollback entry when you resolve this issue.`);
+    setFeedback(`Completed Step ${step.order}: ${step.phase_name}.`);
     if (activeStepIndex + 1 < steps.length) {
-      setTimeout(() => setActiveStepIndex((prev) => Math.min(prev + 1, steps.length - 1)), 350);
+      setTimeout(() => setActiveStepIndex((prev) => Math.min(prev + 1, steps.length - 1)), 250);
     }
   };
 
@@ -139,11 +192,7 @@ export default function ResolutionView({ finding, onResolved, onClose, workspace
     setFeedback(null);
 
     const fileChangeMap = new Map<string, string>();
-    if (followedExact) {
-      steps
-        .filter((step) => step.action_type === "CORE_REMEDIATION")
-        .forEach((step) => fileChangeMap.set(step.file_path, stepCodes[step.order] || step.proposed_code));
-    } else if (customFileContent) {
+    if (!followedExact && customFileContent) {
       fileChangeMap.set(cleanFilePath, customFileContent);
     }
     const fileChanges = Array.from(fileChangeMap, ([file_path, new_code]) => ({
@@ -314,17 +363,63 @@ export default function ResolutionView({ finding, onResolved, onClose, workspace
 
       {/* SECTION 2: STRUCTURED ORDERED REPAIR PLAN STEPPER */}
       <div className="resolution-section-box">
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8, flexWrap: "wrap", gap: 6 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <GitCommit size={14} color="var(--emerald-400)" />
             <span style={{ fontSize: 11, fontWeight: 700, color: "var(--emerald-400)", letterSpacing: "0.04em" }}>
-              Repair steps
+              Step-by-step repair guide
+            </span>
+            {aiGuide?.lineRange && (
+              <span
+                style={{
+                  fontSize: 9.5,
+                  fontFamily: "var(--font-mono)",
+                  padding: "1px 6px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "rgba(34, 211, 238, 0.12)",
+                  border: "1px solid rgba(34, 211, 238, 0.3)",
+                  color: "var(--cyan-400)",
+                }}
+              >
+                Focus {aiGuide.lineRange}
+              </span>
+            )}
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {loadingAiGuide && (
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 10, color: "var(--cyan-400)" }}>
+                <Loader2 size={11} className="animate-spin" />
+                <span>Tailoring instructions with Ollama…</span>
+              </span>
+            )}
+            <span style={{ fontSize: 10, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
+              Step {activeStepIndex + 1} of {steps.length}
             </span>
           </div>
-          <span style={{ fontSize: 10, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
-            Step {activeStepIndex + 1} of {steps.length}
-          </span>
         </div>
+
+        {aiGuide?.explanation && (
+          <div
+            style={{
+              fontSize: 11,
+              lineHeight: 1.45,
+              color: "var(--text-secondary)",
+              background: "rgba(34, 211, 238, 0.08)",
+              border: "1px solid rgba(34, 211, 238, 0.25)",
+              borderRadius: "var(--radius-sm)",
+              padding: "6px 9px",
+              marginBottom: 8,
+            }}
+          >
+            <strong style={{ color: "var(--cyan-400)" }}>AI Guided Strategy ({aiGuide.model}):</strong>{" "}
+            {aiGuide.explanation}
+          </div>
+        )}
+        {!aiGuide && aiFallbackNote && (
+          <div style={{ fontSize: 10.5, color: "var(--text-muted)", marginBottom: 8 }}>
+            {aiFallbackNote}
+          </div>
+        )}
 
         {/* Stepper Tabs */}
         <div className="plan-stepper-tabs">
@@ -345,46 +440,60 @@ export default function ResolutionView({ finding, onResolved, onClose, workspace
           })}
         </div>
 
-        {/* Active Step Details */}
+        {/* Active Step Details (Instruction-focused, no code dumps) */}
         <div className="active-step-card animate-fade-in">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 6 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 8, gap: 8 }}>
             <div>
-              <span className="active-step-eyebrow">Step {currentStep.order}</span>
+              <span className="active-step-eyebrow">
+                Step {currentStep.order} · {currentStep.phase_name}
+              </span>
               <h4 className="active-step-title">{currentStep.action_title}</h4>
             </div>
             <span className="affected-pill">{currentStep.file_path}</span>
           </div>
 
-          <p style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.45, marginBottom: 8 }}>
-            {currentStep.description}
-          </p>
+          <div
+            style={{
+              fontSize: 11.5,
+              color: "var(--text-primary)",
+              lineHeight: 1.55,
+              marginBottom: 10,
+              display: "flex",
+              flexDirection: "column",
+              gap: 5,
+            }}
+          >
+            {currentStep.description
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter(Boolean)
+              .map((line, i) => (
+                <div
+                  key={i}
+                  style={{
+                    padding: "4px 8px",
+                    borderRadius: "var(--radius-sm)",
+                    background: "rgba(255, 255, 255, 0.025)",
+                    borderLeft: "2px solid rgba(52, 211, 153, 0.45)",
+                  }}
+                >
+                  {line}
+                </div>
+              ))}
+          </div>
 
-          {/* Reasoning & Risks */}
-          <details className="step-rationale-details">
-            <summary>Reasoning and risk</summary>
-            <div className="step-meta-box">
-              <p><strong>Reason:</strong> {currentStep.reasoning}</p>
-              <p><strong>Risk:</strong> {currentStep.potential_risks}</p>
-            </div>
-          </details>
-
-          {/* Code / Action Editor */}
-          {currentStep.action_type === "CORE_REMEDIATION" && currentStep.proposed_code && (
-            <div style={{ marginTop: 8 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-                <span style={{ fontSize: 10, fontWeight: 600, color: "var(--text-muted)" }}>
-                  PROPOSED CODE / CHANGES:
-                </span>
-                <span style={{ fontSize: 9.5, color: "var(--text-muted)" }}>Editable</span>
-              </div>
-              <textarea
-                value={stepCodes[currentStep.order] ?? currentStep.proposed_code}
-                onChange={(e) =>
-                  setStepCodes((prev) => ({ ...prev, [currentStep.order]: e.target.value }))
-                }
-                className="step-code-textarea"
-                rows={5}
-              />
+          {(currentStep.reasoning || currentStep.potential_risks) && (
+            <div className="step-meta-box" style={{ marginBottom: 8 }}>
+              {currentStep.reasoning && (
+                <p>
+                  <strong>Why this matters:</strong> {currentStep.reasoning}
+                </p>
+              )}
+              {currentStep.potential_risks && (
+                <p>
+                  <strong>Watch out for:</strong> {currentStep.potential_risks}
+                </p>
+              )}
             </div>
           )}
 
@@ -399,16 +508,12 @@ export default function ResolutionView({ finding, onResolved, onClose, workspace
               {appliedSteps[currentStep.order] ? (
                 <>
                   <CheckCircle2 size={13} color="var(--emerald-400)" />
-                  <span>Staged (update)</span>
+                  <span>Step Completed</span>
                 </>
               ) : (
                 <>
                   <Play size={13} />
-                  <span>
-                    {currentStep.action_type === "CORE_REMEDIATION"
-                      ? `Stage Step ${currentStep.order}`
-                      : "Mark Review Complete"}
-                  </span>
+                  <span>Mark Step Complete</span>
                 </>
               )}
             </button>

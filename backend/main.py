@@ -35,8 +35,11 @@ from services.workspace_manager import (
 # --- [Prateek | Modules 3, 4 & 5] Debt Analyzer, AI Router & Guided Repair Imports ---
 from services.debt_detector import DebtReport, GraphPayload, analyze_debt
 from services.repair_planner import (
+    AIRepairFixRequest,
+    AIRepairFixResponse,
     TestValidationRequest,
     TestValidationResult,
+    generate_ai_guided_fix,
     validate_repair_with_tests,
 )
 from services.llm_router import (
@@ -255,6 +258,14 @@ def validate_repair_tests(request: TestValidationRequest) -> TestValidationResul
         return validate_repair_with_tests(request)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Validation failed: {exc}") from exc
+
+
+@app.post("/api/repair/ai-fix", response_model=AIRepairFixResponse)
+def generate_ai_repair_fix(request: AIRepairFixRequest) -> AIRepairFixResponse:
+    try:
+        return generate_ai_guided_fix(request)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"AI guided repair generation failed: {exc}") from exc
 # [Nishtha | Module 2] Architecture Explainer, Onboarding & Codebase Q&A endpoints
 @app.post("/api/explain-architecture", response_model=ArchitectureReport)
 def explain_architecture_endpoint(graph: GraphPayload) -> ArchitectureReport:

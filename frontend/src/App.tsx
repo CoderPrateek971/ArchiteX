@@ -80,8 +80,208 @@ type DirectoryPickerWindow = Window & {
   showDirectoryPicker?: (options: { mode: "readwrite" }) => Promise<SourceDirectory>;
 };
 
+const DIR_HANDLE_DB = "architex-directory-handles";
+const DIR_HANDLE_STORE = "handles";
+
+function openDirectoryHandleDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") {
+      reject(new Error("IndexedDB unavailable"));
+      return;
+    }
+    const req = indexedDB.open(DIR_HANDLE_DB, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(DIR_HANDLE_STORE)) {
+        req.result.createObjectStore(DIR_HANDLE_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("Could not open IndexedDB"));
+  });
+}
+
+async function savePersistedDirectory(key: string, directory: SourceDirectory): Promise<void> {
+  try {
+    const db = await openDirectoryHandleDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(DIR_HANDLE_STORE, "readwrite");
+      tx.objectStore(DIR_HANDLE_STORE).put(directory, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // Ignore persistence errors (private browsing / unsupported handles)
+  }
+}
+
+async function loadPersistedDirectory(key: string): Promise<SourceDirectory | null> {
+  try {
+    const db = await openDirectoryHandleDb();
+    const handle = await new Promise<SourceDirectory | null>((resolve, reject) => {
+      const tx = db.transaction(DIR_HANDLE_STORE, "readonly");
+      const req = tx.objectStore(DIR_HANDLE_STORE).get(key);
+      req.onsuccess = () => resolve((req.result as SourceDirectory | undefined) ?? null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return handle;
+  } catch {
+    return null;
+  }
+}
+
 function normalizeLineEndings(code: string): string {
   return code.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
+type PythonScope = { name: string; kind: "class" | "function"; path: string; start: number; end: number };
+
+function pythonScopes(code: string): PythonScope[] {
+  const lines = normalizeLineEndings(code).split("\n");
+  const declarations: Array<{ name: string; kind: "class" | "function"; indent: number; start: number; end: number; path: string }> = [];
+  const stack: Array<{ name: string; indent: number }> = [];
+  lines.forEach((line, index) => {
+    const match = line.match(/^(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(|^(\s*)class\s+([A-Za-z_]\w*)\b/);
+    if (!match) return;
+    const indent = (match[1] ?? match[3] ?? "").length;
+    while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
+    const kind = match[2] ? "function" : "class";
+    const name = match[2] ?? match[4];
+    const path = [...stack.map((item) => item.name), name].join(".");
+    declarations.push({ name, kind, indent, start: index, end: lines.length, path });
+    stack.push({ name, indent });
+  });
+  for (const declaration of declarations) {
+    for (let index = declaration.start + 1; index < lines.length; index += 1) {
+      const line = lines[index];
+      if (!line.trim()) continue;
+      const indent = line.match(/^\s*/)?.[0].length ?? 0;
+      if (indent <= declaration.indent) {
+        declaration.end = index;
+        break;
+      }
+    }
+  }
+  return declarations;
+}
+
+function findRepairScope(code: string, finding: DebtFinding, desiredPath?: string): PythonScope | null {
+  const scopes = pythonScopes(code);
+  if (desiredPath) return scopes.find((scope) => scope.path === desiredPath) ?? null;
+  const line = Math.max(1, finding.line_number ?? 1) - 1;
+  const titleMatch = (finding.title || "").match(/(?:Public )?(Function|Class) [`']?([A-Za-z_]\w*)/);
+  if (titleMatch) {
+    const kind = titleMatch[1].toLowerCase() as PythonScope["kind"];
+    const matches = scopes.filter((scope) => scope.kind === kind && scope.name === titleMatch[2]);
+    return matches.sort((a, b) => Math.abs(a.start - line) - Math.abs(b.start - line))[0] ?? null;
+  }
+  const containing = scopes.filter((scope) => scope.start <= line && line < scope.end);
+  return containing.filter((scope) => scope.kind === "function").sort((a, b) => b.start - a.start)[0]
+    ?? containing.sort((a, b) => b.start - a.start)[0]
+    ?? null;
+}
+
+function mergeRepairIntoLinkedSource(
+  baseCode: string,
+  repairedCode: string,
+  currentCode: string,
+  finding: DebtFinding,
+): string {
+  const baseScope = findRepairScope(baseCode, finding);
+  const updatedScope = baseScope ? findRepairScope(repairedCode, finding, baseScope.path) : null;
+  const currentScope = baseScope ? findRepairScope(currentCode, finding, baseScope.path) : null;
+  if (!(baseScope && updatedScope && currentScope)) {
+    // Module-level auto-fixes (e.g., wildcard import expansion) have no enclosing function/class.
+    if (!baseScope && normalizeLineEndings(currentCode) === normalizeLineEndings(baseCode)) {
+      return repairedCode;
+    }
+    throw new Error("Could not safely identify the repair target in the current file. No local changes were overwritten.");
+  }
+  const baseLines = normalizeLineEndings(baseCode).split("\n");
+  const repairedLines = normalizeLineEndings(repairedCode).split("\n");
+  const currentLines = normalizeLineEndings(currentCode).split("\n");
+  const baseTarget = baseLines.slice(baseScope.start, baseScope.end).join("\n");
+  const currentTarget = currentLines.slice(currentScope.start, currentScope.end).join("\n");
+  if (baseTarget !== currentTarget) {
+    throw new Error(`The target ${baseScope.kind} \`${baseScope.name}\` in this file changed since analysis. No local changes were overwritten.`);
+  }
+  return [
+    ...currentLines.slice(0, currentScope.start),
+    ...repairedLines.slice(updatedScope.start, updatedScope.end),
+    ...currentLines.slice(currentScope.end),
+  ].join("\n");
+}
+
+function assertRepairTargetUnchanged(baseCode: string, currentCode: string, finding: DebtFinding): PythonScope {
+  const baseScope = findRepairScope(baseCode, finding);
+  const currentScope = baseScope ? findRepairScope(currentCode, finding, baseScope.path) : null;
+  if (!baseScope || !currentScope) {
+    throw new Error("Could not safely identify the repair target in the current file. No local changes were overwritten.");
+  }
+  const baseTarget = normalizeLineEndings(baseCode).split("\n").slice(baseScope.start, baseScope.end).join("\n");
+  const currentTarget = normalizeLineEndings(currentCode).split("\n").slice(currentScope.start, currentScope.end).join("\n");
+  if (baseTarget !== currentTarget) {
+    throw new Error(`The target ${baseScope.kind} \`${baseScope.name}\` in this file changed since analysis. No local changes were overwritten.`);
+  }
+  return baseScope;
+}
+
+function renamePythonIdentifierTokens(source: string, oldName: string, newName: string): string {
+  let output = "";
+  let index = 0;
+  while (index < source.length) {
+    const char = source[index];
+    if (char === "#") {
+      const end = source.indexOf("\n", index);
+      const stop = end < 0 ? source.length : end;
+      output += source.slice(index, stop);
+      index = stop;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      const triple = source.slice(index, index + 3) === char.repeat(3);
+      const delimiter = triple ? char.repeat(3) : char;
+      const start = index;
+      index += delimiter.length;
+      while (index < source.length) {
+        if (source[index] === "\\") { index += 2; continue; }
+        if (source.slice(index, index + delimiter.length) === delimiter) { index += delimiter.length; break; }
+        index += 1;
+      }
+      output += source.slice(start, index);
+      continue;
+    }
+    if (/[A-Za-z_]/.test(char)) {
+      let end = index + 1;
+      while (end < source.length && /[A-Za-z0-9_]/.test(source[end])) end += 1;
+      const token = source.slice(index, end);
+      output += token === oldName ? newName : token;
+      index = end;
+      continue;
+    }
+    output += char;
+    index += 1;
+  }
+  return output;
+}
+
+async function writeRenamedLinkedSourceFile(
+  root: SourceDirectory,
+  relativePath: string,
+  baseCode: string,
+  oldName: string,
+  newName: string,
+  finding: DebtFinding,
+  isPrimaryFile: boolean,
+): Promise<void> {
+  const target = await resolveLinkedFileHandle(root, relativePath, "The target file path is not safe to write.");
+  const current = await (await target.getFile()).text();
+  if (isPrimaryFile) assertRepairTargetUnchanged(baseCode, current, finding);
+  const renamed = renamePythonIdentifierTokens(current, oldName, newName);
+  const writable = await target.createWritable();
+  await writable.write(renamed);
+  await writable.close();
 }
 
 async function resolveLinkedFileHandle(
@@ -114,6 +314,21 @@ async function writeLinkedSourceFile(
 
   const writable = await target.createWritable();
   await writable.write(updatedCode);
+  await writable.close();
+}
+
+async function writeTargetedLinkedSourceFile(
+  root: SourceDirectory,
+  relativePath: string,
+  baseCode: string,
+  repairedCode: string,
+  finding: DebtFinding,
+): Promise<void> {
+  const target = await resolveLinkedFileHandle(root, relativePath, "The target file path is not safe to write.");
+  const current = await (await target.getFile()).text();
+  const merged = mergeRepairIntoLinkedSource(baseCode, repairedCode, current, finding);
+  const writable = await target.createWritable();
+  await writable.write(merged);
   await writable.close();
 }
 
@@ -155,6 +370,17 @@ export default function App() {
   const [uploading, setUploading] = useState(false);
   const [exportingWorkspace, setExportingWorkspace] = useState(false);
   const [linkedSourceDirectory, setLinkedSourceDirectory] = useState<SourceDirectory | null>(null);
+  const linkedSourceDirectoryRef = useRef<SourceDirectory | null>(null);
+  const folderPromptDeclinedRef = useRef(false);
+  const setRememberedSourceDirectory = (dir: SourceDirectory | null) => {
+    linkedSourceDirectoryRef.current = dir;
+    setLinkedSourceDirectory(dir);
+    if (dir) {
+      folderPromptDeclinedRef.current = false;
+      const cacheKey = graph?.repo_root || fileName || graph?.workspace_id || "default";
+      void savePersistedDirectory(cacheKey, dir);
+    }
+  };
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [autoSolvingId, setAutoSolvingId] = useState<string | null>(null);
@@ -178,9 +404,27 @@ export default function App() {
     };
   }, [findings]);
 
-  const visibleFindings = findings.filter(
-    (finding) => finding.severity.trim().toLowerCase() === tab.toLowerCase()
-  );
+  const visibleFindings = useMemo(() => {
+    const activeTab = tab.toLowerCase();
+    const categoryRank = (finding: DebtFinding): number => {
+      const cat = (finding.category || "").trim().toLowerCase();
+      if (activeTab === "high") {
+        if (cat.includes("security")) return 0;
+        if (cat.includes("runtime")) return 1;
+        return 2;
+      }
+      if (activeTab === "medium") {
+        return cat.includes("logic") ? 0 : 1;
+      }
+      return 0;
+    };
+
+    return findings
+      .filter((finding) => finding.severity.trim().toLowerCase() === activeTab)
+      .map((finding, idx) => ({ finding, idx, rank: categoryRank(finding) }))
+      .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx))
+      .map(({ finding }) => finding);
+  }, [findings, tab]);
 
   useEffect(() => {
     localStorage.setItem("architex-theme", theme);
@@ -307,7 +551,8 @@ export default function App() {
 
     setError(null);
     setUploading(true);
-    setLinkedSourceDirectory(null);
+    folderPromptDeclinedRef.current = false;
+    setRememberedSourceDirectory(null);
     setFindings([]);
     setSelectedPath(null);
     setActiveFinding(null);
@@ -327,16 +572,16 @@ export default function App() {
   async function verifyLinkedSourceFile(
   root: SourceDirectory,
   relativePath: string,
-  expectedOriginal: string
+  expectedOriginal: string,
+  proposedCode: string,
+  finding: DebtFinding,
 ): Promise<void> {
   try {
     const target = await resolveLinkedFileHandle(root, relativePath, "The target file path is not safe to read.");
     const current = await (await target.getFile()).text();
-    if (normalizeLineEndings(current) !== normalizeLineEndings(expectedOriginal)) {
-      throw new Error(`${relativePath} has changed since ${fileName || "the ZIP"} was uploaded. No local changes were overwritten. Link another folder or upload the latest project ZIP.`);
-    }
+    mergeRepairIntoLinkedSource(expectedOriginal, proposedCode, current, finding);
   } catch (err) {
-    if (err instanceof Error && (err.message.includes("has changed since") || err.message.includes("folder access") || err.message.includes("not safe to read"))) throw err;
+    if (err instanceof Error && (err.message.includes("changed since") || err.message.includes("folder access") || err.message.includes("not safe to read") || err.message.includes("Could not safely identify"))) throw err;
     if (err instanceof DOMException && err.name === "NotAllowedError") {
       throw new Error("Chrome blocked access to this folder. Reset file access for localhost:3000 in Site settings, reload, and link the folder again.");
     }
@@ -373,7 +618,8 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
 
     setError(null);
     setUploading(true);
-    setLinkedSourceDirectory(null);
+    folderPromptDeclinedRef.current = false;
+    setRememberedSourceDirectory(null);
     setFindings([]);
     setSelectedPath(null);
     setActiveFinding(null);
@@ -406,7 +652,8 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
     setArchReport(null);
     setOnboardingDoc(null);
     setOnboardingError(null);
-    setLinkedSourceDirectory(null);
+    folderPromptDeclinedRef.current = false;
+    setRememberedSourceDirectory(null);
 
     if (inputRef.current) {
       inputRef.current.value = "";
@@ -483,7 +730,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
         setError(`This folder is missing ${missingFiles.slice(0, 3).join(", ")}. Choose the extracted ${fileName || "project"} folder that directly contains the uploaded project files.`);
         return;
       }
-      setLinkedSourceDirectory(directory);
+      setRememberedSourceDirectory(directory);
       setError(null);
       setAutoSolveFeedback(null);
       setRepairNotice(null);
@@ -493,26 +740,49 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
     }
   };
 
-  async function chooseSourceDirectoryForRepair(): Promise<SourceDirectory | null> {
-    if (linkedSourceDirectory) {
+  async function chooseSourceDirectoryForRepair(targetRelativePath?: string): Promise<SourceDirectory | null> {
+    const activeDir = linkedSourceDirectoryRef.current || linkedSourceDirectory;
+    if (activeDir) {
       try {
-        await ensureDirectoryWriteAccess(linkedSourceDirectory);
-        return linkedSourceDirectory;
+        await ensureDirectoryWriteAccess(activeDir);
+        return activeDir;
       } catch (err) {
         setError(errorMessage(err));
         return null;
       }
     }
+
+    const cacheKey = graph?.repo_root || fileName || graph?.workspace_id || "default";
+    const persisted = await loadPersistedDirectory(cacheKey);
+    if (persisted && (!targetRelativePath || (await linkedFileExists(persisted, targetRelativePath)))) {
+      try {
+        await ensureDirectoryWriteAccess(persisted);
+        setRememberedSourceDirectory(persisted);
+        setError(null);
+        return persisted;
+      } catch {
+        // Fall through to one-time prompt if stored permission was revoked
+      }
+    }
+
+    if (folderPromptDeclinedRef.current) {
+      return null;
+    }
+
     const picker = (window as DirectoryPickerWindow).showDirectoryPicker;
     if (!picker) return null;
     try {
       const directory = await picker({ mode: "readwrite" });
       await ensureDirectoryWriteAccess(directory);
+      setRememberedSourceDirectory(directory);
       setError(null);
       return directory;
     } catch (err) {
-      // The user may cancel the picker and still choose to save the workspace fix.
-      if (err instanceof DOMException && err.name === "AbortError") return null;
+      // Remember cancellation for this workspace so we only prompt once.
+      if (err instanceof DOMException && err.name === "AbortError") {
+        folderPromptDeclinedRef.current = true;
+        return null;
+      }
       setError(errorMessage(err));
       return null;
     }
@@ -525,7 +795,17 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
     const originalCode = graph?.file_map?.[cleanFileName];
     const proposedCode = finding.proposed_code || finding.structured_plan?.proposed_code || "";
     const renameFrom = finding.title?.match(/Function [`']?([A-Za-z_]\w*)/)?.[1];
-    const renameTo = proposedCode.match(/^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/m)?.[1];
+    const proposedLines = normalizeLineEndings(proposedCode).split("\n");
+    const targetDefLine = finding.line_number && finding.line_number >= 1
+      ? proposedLines[finding.line_number - 1] ?? ""
+      : "";
+    const renameToFromLine = targetDefLine.match(/^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/)?.[1];
+    const renameToFromSuggestion = finding.suggested_fix?.match(
+      /Rename\s+[`']?[A-Za-z_]\w*[`']?\s+to\s+[`']?([A-Za-z_]\w*)[`']?/i
+    )?.[1];
+    const renameTo = renameToFromLine
+      || renameToFromSuggestion
+      || proposedCode.match(/^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/m)?.[1];
     const isFunctionRename = Boolean(
       finding.title?.includes("Weak or Non-Descriptive Naming") && renameFrom && renameTo && renameFrom !== renameTo
     );
@@ -535,40 +815,40 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
       setAutoSolveFeedback({ key: findingKey, message: "No safe automatic patch is available for this finding yet." });
       return;
     }
+    if (originalCode === undefined) {
+      setAutoSolveFeedback({ key: findingKey, message: `Could not read ${cleanFileName} from the uploaded project. Re-upload the ZIP and retry.` });
+      return;
+    }
     setAutoSolvingId(findingKey);
 
     try {
-      // ZIP uploads are isolated from the user's disk. Ask for the extracted
-      // project folder during this click so the same fix can also be written
-      // back to its matching local file.
-      const sourceDirectory = await chooseSourceDirectoryForRepair();
-      if (!sourceDirectory) {
-        setAutoSolveFeedback({
-          key: findingKey,
-          message: "Folder access was not granted, so the fix was not applied. Click Link another folder and choose the extracted project folder. If Chrome keeps denying access, reset file access for localhost:3000 in Site settings, reload, and try again.",
-        });
-        return;
-      }
-      if (sourceDirectory && originalCode !== undefined) {
+      const hadLinkedDir = Boolean(linkedSourceDirectoryRef.current || linkedSourceDirectory);
+      const sourceDirectory = await chooseSourceDirectoryForRepair(cleanFileName);
+      let canWriteToLinkedDir = false;
+      let localSkipNote = "";
+
+      if (sourceDirectory) {
         try {
-          const filesToCheck: Array<[string, string]> = isFunctionRename
-            ? Object.entries(graph?.file_map || {}).filter(([path]) => path.endsWith(".py"))
-            : [[cleanFileName, originalCode] as [string, string]];
-          for (const [path, contents] of filesToCheck) {
-            await verifyLinkedSourceFile(sourceDirectory, path, contents);
+          if (isFunctionRename) {
+            assertRepairTargetUnchanged(originalCode, await (await resolveLinkedFileHandle(
+              sourceDirectory,
+              cleanFileName,
+              "The target file path is not safe to read.",
+            )).getFile().then((file) => file.text()), finding);
+          } else {
+            await verifyLinkedSourceFile(sourceDirectory, cleanFileName, originalCode, proposedCode, finding);
           }
+          setRememberedSourceDirectory(sourceDirectory);
+          canWriteToLinkedDir = true;
         } catch (verifyError) {
-          setLinkedSourceDirectory(null);
-          setAutoSolveFeedback({
-            key: findingKey,
-            message: verifyError instanceof Error ? verifyError.message : "The selected folder does not contain the original project file.",
-          });
-          return;
+          // Keep previously linked folder intact unless first-time selection didn't contain project files at all.
+          if (!hadLinkedDir && !(await linkedFileExists(sourceDirectory, cleanFileName))) {
+            setRememberedSourceDirectory(null);
+          }
+          localSkipNote = verifyError instanceof Error
+            ? verifyError.message
+            : "Local folder write-back skipped for this file.";
         }
-        setLinkedSourceDirectory(sourceDirectory);
-      } else {
-        setAutoSolveFeedback({ key: findingKey, message: `Could not read ${cleanFileName} from the uploaded project. Re-upload the ZIP and retry.` });
-        return;
       }
       const res = await applyAutomaticRepair({
         issue_id: finding.id || `ISSUE-${cleanFileName}-${finding.line_number ?? 0}`,
@@ -581,19 +861,34 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
         ...(isFunctionRename ? { rename_symbol_from: renameFrom, rename_symbol_to: renameTo } : {}),
         approval: true,
         expected_original_code: originalCode,
+        line_number: finding.line_number ?? null,
       });
 
       if (res.success) {
         const updatedFiles = res.updated_files && Object.keys(res.updated_files).length > 0
           ? res.updated_files
           : { [cleanFileName]: proposedCode };
-        let localWritebackMessage = "Download the updated project ZIP to save the changed project files.";
-        if (sourceDirectory && originalCode !== undefined) {
+        let localWritebackMessage = localSkipNote
+          ? `${localSkipNote} Download the updated project ZIP or keep editing in ArchiteX.`
+          : "Download the updated project ZIP to save changed files locally (or click 'Link source folder').";
+        if (sourceDirectory && canWriteToLinkedDir && originalCode !== undefined) {
           try {
             for (const [path, code] of Object.entries(updatedFiles)) {
               const previousCode = graph?.file_map?.[path];
               if (previousCode === undefined) throw new Error(`Could not verify ${path} against the uploaded project.`);
-              await writeLinkedSourceFile(sourceDirectory, path, previousCode, code);
+              if (isFunctionRename) {
+                await writeRenamedLinkedSourceFile(
+                  sourceDirectory,
+                  path,
+                  previousCode,
+                  renameFrom!,
+                  renameTo!,
+                  finding,
+                  path === cleanFileName,
+                );
+              } else {
+                await writeTargetedLinkedSourceFile(sourceDirectory, path, previousCode, code, finding);
+              }
             }
             localWritebackMessage = `Updated ${Object.keys(updatedFiles).length} file(s) in ${sourceDirectory.name}.`;
           } catch (writeError) {
@@ -1028,7 +1323,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
         onClick={() => {
           setSelectedPath(finding.file_name);
 
-          if (!isLow) {
+          if (!isLow || !hasSafeAutoFix) {
             setActiveFinding(finding);
           } else {
             setActiveFinding(null);
@@ -1107,13 +1402,13 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
                   )}
 
                   <div className="card-action-box" onClick={(e) => e.stopPropagation()}>
-                    {finding.severity === "Low" ? (
+                    {finding.severity === "Low" && hasSafeAutoFix ? (
                       <div>
                         <p className="fix-preview-text">
                           <strong className="fix-preview-label">Suggested fix:</strong>{" "}
                           {finding.suggested_fix}
                         </p>
-                        {hasSafeAutoFix ? <button
+                        <button
                           type="button"
                           disabled={isSolvingThis}
                           onClick={(e) => {
@@ -1133,7 +1428,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
                               <span>Apply fix</span>
                             </>
                           )}
-                        </button> : <p className="no-auto-fix">No safe automatic patch is available for this issue.</p>}
+                        </button>
                         {autoSolveFeedback?.key === findingKey && (
                           <div className="auto-solve-feedback" role="status">
                             <span>{autoSolveFeedback.message}</span>
@@ -1143,7 +1438,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
                                 <pre>{autoSolveFeedback.details}</pre>
                               </details>
                             )}
-                            {(autoSolveFeedback.message.includes("has changed since") || autoSolveFeedback.message.includes("Could not find") || autoSolveFeedback.message.includes("Folder access was not granted")) && (
+                            {(autoSolveFeedback.message.includes("Could not find") || autoSolveFeedback.message.includes("Folder access was not granted")) && (
                               <button
                                 type="button"
                                 className="feedback-link-button"
@@ -1158,17 +1453,25 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
                         )}
                       </div>
                       ) : (
-                        <div style={{ display: "flex", width: "100%", justifyContent: "flex-end" }}>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedPath(finding.file_name);
-                              setActiveFinding(finding);
-                            }}
-                            className="btn-guide"
-                          >
-                            Open Resolution Guide
-                          </button>
+                        <div>
+                          {finding.severity === "Low" && finding.suggested_fix && (
+                            <p className="fix-preview-text">
+                              <strong className="fix-preview-label">Suggested fix:</strong>{" "}
+                              {finding.suggested_fix}
+                            </p>
+                          )}
+                          <div style={{ display: "flex", width: "100%", justifyContent: "flex-end" }}>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedPath(finding.file_name);
+                                setActiveFinding(finding);
+                              }}
+                              className="btn-guide"
+                            >
+                              Open Resolution Guide
+                            </button>
+                          </div>
                         </div>
                       )}
                     </div>

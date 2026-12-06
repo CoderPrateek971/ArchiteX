@@ -154,6 +154,22 @@ _GENERIC_NOUNS = {
     "res", "result", "ret", "out", "output", "item", "obj", "data",
 }
 
+_KNOWN_SECRET_PLACEHOLDERS = {
+    "password", "your-password", "your_password", "change-me", "change-me-now",
+    "changeme", "secret", "your-secret", "your_secret", "example", "example-key",
+    "test", "test-key", "test-secret", "dummy", "placeholder", "not-a-secret",
+}
+
+
+def _looks_like_placeholder_secret(value: str) -> bool:
+    """Avoid reporting common examples and test fixtures as leaked credentials."""
+    normalized = re.sub(r"[^a-z0-9]+", "-", value.strip().lower()).strip("-")
+    if normalized in _KNOWN_SECRET_PLACEHOLDERS:
+        return True
+    if re.fullmatch(r"(?:x{4,}|\*{4,}|0{8,}|1{8,})", value.strip(), re.IGNORECASE):
+        return True
+    return any(token in normalized for token in ("your-api-key", "replace-with", "insert-key-here", "example-secret"))
+
 _LOAD_CALLS = {"open", "read", "load", "loads", "fetch", "get", "find", "select", "query", "read_text"}
 _SAVE_CALLS = {"write", "save", "dump", "dumps", "insert", "update", "post", "send", "emit", "write_text"}
 _CALC_CALLS = {"sum", "len", "min", "max", "round", "abs", "mean", "avg"}
@@ -415,6 +431,348 @@ def compute_nesting_depth(node: ast.AST) -> int:
 # =====================================================================
 
 
+def _iter_function_scope_nodes(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.AST]:
+    """Collect AST nodes inside fn_node's own body without entering nested defs/classes/lambdas."""
+    collected: list[ast.AST] = []
+    stack: list[ast.AST] = list(reversed(fn_node.body))
+    while stack:
+        curr = stack.pop()
+        collected.append(curr)
+        if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        for child in reversed(list(ast.iter_child_nodes(curr))):
+            stack.append(child)
+    return collected
+
+
+def _all_paths_exit(stmts: list[ast.stmt]) -> bool:
+    """Return True if control flow through stmts always terminates via return or raise."""
+    for stmt in stmts:
+        if isinstance(stmt, (ast.Return, ast.Raise)):
+            return True
+        if isinstance(stmt, ast.If):
+            if stmt.orelse and _all_paths_exit(stmt.body) and _all_paths_exit(stmt.orelse):
+                return True
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            if _all_paths_exit(stmt.body):
+                return True
+        elif isinstance(stmt, ast.Try):
+            if _all_paths_exit(stmt.finalbody):
+                return True
+            if (
+                _all_paths_exit(stmt.body)
+                and all(_all_paths_exit(h.body) for h in stmt.handlers)
+                and (not stmt.orelse or _all_paths_exit(stmt.orelse))
+            ):
+                return True
+    return False
+
+
+class _FunctionBindings(ast.NodeVisitor):
+    """Collect names local to one function without entering nested scopes."""
+
+    def __init__(self) -> None:
+        self.bound: set[str] = set()
+        self.declared_global: set[str] = set()
+        self.declared_nonlocal: set[str] = set()
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
+            self.bound.add(node.id)
+
+    def visit_Global(self, node: ast.Global) -> None:
+        self.declared_global.update(node.names)
+
+    def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
+        self.declared_nonlocal.update(node.names)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self.bound.add(node.name)
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        return
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self.bound.add(node.name)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        self.bound.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        self.bound.update(alias.asname or alias.name for alias in node.names if alias.name != "*")
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if node.type:
+            self.visit(node.type)
+        if node.name:
+            self.bound.add(node.name)
+        for statement in node.body:
+            self.visit(statement)
+
+    def visit_comprehension(self, node: ast.comprehension) -> None:
+        # Comprehension targets belong to the comprehension's implicit scope.
+        self.visit(node.iter)
+        for condition in node.ifs:
+            self.visit(condition)
+
+    def visit_MatchAs(self, node: ast.MatchAs) -> None:
+        if node.pattern:
+            self.visit(node.pattern)
+        if node.name:
+            self.bound.add(node.name)
+
+    def visit_MatchStar(self, node: ast.MatchStar) -> None:
+        if node.name:
+            self.bound.add(node.name)
+
+    def visit_MatchMapping(self, node: ast.MatchMapping) -> None:
+        for key in node.keys:
+            self.visit(key)
+        for pattern in node.patterns:
+            self.visit(pattern)
+        if node.rest:
+            self.bound.add(node.rest)
+
+
+def _bind_target(target: ast.AST, assigned: set[str], read_expression) -> None:
+    if isinstance(target, ast.Name):
+        assigned.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for element in target.elts:
+            _bind_target(element, assigned, read_expression)
+    elif isinstance(target, ast.Starred):
+        _bind_target(target.value, assigned, read_expression)
+    else:
+        read_expression(target, assigned)
+
+
+def _find_unbound_local_reads(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> list[tuple[str, int]]:
+    bindings = _FunctionBindings()
+    for statement in function.body:
+        bindings.visit(statement)
+    params = {
+        argument.arg
+        for argument in [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
+    }
+    if function.args.vararg:
+        params.add(function.args.vararg.arg)
+    if function.args.kwarg:
+        params.add(function.args.kwarg.arg)
+    locals_ = (bindings.bound | params) - bindings.declared_global - bindings.declared_nonlocal
+    findings: dict[str, int] = {}
+
+    def read_expression(node: ast.AST | None, assigned: set[str]) -> None:
+        if node is None:
+            return
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load) and node.id in locals_ and node.id not in assigned:
+                findings.setdefault(node.id, node.lineno)
+            return
+        if isinstance(node, ast.NamedExpr):
+            read_expression(node.value, assigned)
+            _bind_target(node.target, assigned, read_expression)
+            return
+        if isinstance(node, ast.BoolOp):
+            if node.values:
+                read_expression(node.values[0], assigned)
+            # Every later operand may be skipped by short-circuit evaluation.
+            for operand in node.values[1:]:
+                read_expression(operand, set(assigned))
+            return
+        if isinstance(node, ast.IfExp):
+            read_expression(node.test, assigned)
+            left = set(assigned)
+            right = set(assigned)
+            read_expression(node.body, left)
+            read_expression(node.orelse, right)
+            assigned.intersection_update(left & right)
+            return
+        if isinstance(node, ast.Lambda):
+            for default in [*node.args.defaults, *(value for value in node.args.kw_defaults if value is not None)]:
+                read_expression(default, assigned)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            comp_assigned = set(assigned)
+            for generator in node.generators:
+                read_expression(generator.iter, comp_assigned)
+                _bind_target(generator.target, comp_assigned, read_expression)
+                for condition in generator.ifs:
+                    read_expression(condition, comp_assigned)
+            if isinstance(node, ast.DictComp):
+                read_expression(node.key, comp_assigned)
+                read_expression(node.value, comp_assigned)
+            else:
+                read_expression(node.elt, comp_assigned)
+            return
+        for child in ast.iter_child_nodes(node):
+            read_expression(child, assigned)
+
+    def merge_paths(paths: list[set[str] | None]) -> set[str] | None:
+        live = [path for path in paths if path is not None]
+        return set.intersection(*live) if live else None
+
+    def has_loop_break(statements: list[ast.stmt]) -> bool:
+        class BreakFinder(ast.NodeVisitor):
+            found = False
+
+            def visit_Break(self, node: ast.Break) -> None:
+                self.found = True
+
+            def visit_For(self, node: ast.For) -> None:
+                return
+
+            visit_AsyncFor = visit_For
+
+            def visit_While(self, node: ast.While) -> None:
+                return
+
+            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                return
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+            visit_Lambda = visit_FunctionDef
+
+        finder = BreakFinder()
+        for statement in statements:
+            finder.visit(statement)
+        return finder.found
+
+    def flow_block(statements: list[ast.stmt], incoming: set[str]) -> set[str] | None:
+        state: set[str] | None = set(incoming)
+        for statement in statements:
+            if state is None:
+                break
+            state = flow_statement(statement, state)
+        return state
+
+    def flow_statement(statement: ast.stmt, incoming: set[str]) -> set[str] | None:
+        assigned = set(incoming)
+        if isinstance(statement, ast.If):
+            read_expression(statement.test, assigned)
+            body = flow_block(statement.body, assigned)
+            other = flow_block(statement.orelse, assigned) if statement.orelse else set(assigned)
+            return merge_paths([body, other])
+        if isinstance(statement, (ast.For, ast.AsyncFor, ast.While)):
+            if isinstance(statement, ast.While):
+                read_expression(statement.test, assigned)
+            else:
+                read_expression(statement.iter, assigned)
+            body_in = set(assigned)
+            if not isinstance(statement, ast.While):
+                _bind_target(statement.target, body_in, read_expression)
+            flow_block(statement.body, body_in)
+            after = flow_block(statement.orelse, assigned) if statement.orelse else set(assigned)
+            if has_loop_break(statement.body):
+                return merge_paths([after, set(assigned)])
+            return after
+        if isinstance(statement, (ast.With, ast.AsyncWith)):
+            for item in statement.items:
+                read_expression(item.context_expr, assigned)
+                if item.optional_vars:
+                    _bind_target(item.optional_vars, assigned, read_expression)
+            return flow_block(statement.body, assigned)
+        if isinstance(statement, ast.Try):
+            body = flow_block(statement.body, assigned)
+            normal = flow_block(statement.orelse, body) if body is not None and statement.orelse else body
+            paths: list[set[str] | None] = [normal]
+            for handler in statement.handlers:
+                handler_in = set(assigned)
+                read_expression(handler.type, handler_in)
+                if handler.name:
+                    handler_in.add(handler.name)
+                handled = flow_block(handler.body, handler_in)
+                if handler.name and handled is not None:
+                    handled.discard(handler.name)
+                paths.append(handled)
+            merged = merge_paths(paths)
+            return flow_block(statement.finalbody, merged) if merged is not None and statement.finalbody else merged
+        if isinstance(statement, ast.Match):
+            read_expression(statement.subject, assigned)
+            paths: list[set[str] | None] = []
+            exhaustive = False
+            for case in statement.cases:
+                case_in = set(assigned)
+                # Match captures are assigned before a case guard is evaluated.
+                for capture in ast.walk(case.pattern):
+                    if isinstance(capture, (ast.MatchAs, ast.MatchStar)) and capture.name:
+                        case_in.add(capture.name)
+                    elif isinstance(capture, ast.MatchMapping) and capture.rest:
+                        case_in.add(capture.rest)
+                read_expression(case.guard, case_in)
+                paths.append(flow_block(case.body, case_in))
+                if case.guard is None and isinstance(case.pattern, ast.MatchAs) and case.pattern.pattern is None:
+                    exhaustive = True
+            if not exhaustive:
+                paths.append(set(assigned))
+            return merge_paths(paths)
+        if isinstance(statement, (ast.Return, ast.Raise)):
+            read_expression(statement.value if isinstance(statement, ast.Return) else statement.exc, assigned)
+            if isinstance(statement, ast.Raise):
+                read_expression(statement.cause, assigned)
+            return None
+        if isinstance(statement, (ast.Break, ast.Continue)):
+            return None
+        if isinstance(statement, ast.Assign):
+            read_expression(statement.value, assigned)
+            for target in statement.targets:
+                _bind_target(target, assigned, read_expression)
+            return assigned
+        if isinstance(statement, ast.AnnAssign):
+            read_expression(statement.annotation, assigned)
+            read_expression(statement.value, assigned)
+            if statement.value is not None:
+                _bind_target(statement.target, assigned, read_expression)
+            return assigned
+        if isinstance(statement, ast.AugAssign):
+            read_expression(statement.target, assigned)
+            read_expression(statement.value, assigned)
+            _bind_target(statement.target, assigned, read_expression)
+            return assigned
+        if isinstance(statement, ast.Delete):
+            for target in statement.targets:
+                read_expression(target, assigned)
+                if isinstance(target, ast.Name):
+                    assigned.discard(target.id)
+            return assigned
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for expression in [*statement.decorator_list, *statement.args.defaults, *(v for v in statement.args.kw_defaults if v is not None)]:
+                read_expression(expression, assigned)
+            assigned.add(statement.name)
+            return assigned
+        if isinstance(statement, ast.ClassDef):
+            for expression in [*statement.decorator_list, *statement.bases, *(kw.value for kw in statement.keywords)]:
+                read_expression(expression, assigned)
+            assigned.add(statement.name)
+            return assigned
+        if isinstance(statement, ast.Import):
+            assigned.update(alias.asname or alias.name.split(".")[0] for alias in statement.names)
+            return assigned
+        if isinstance(statement, ast.ImportFrom):
+            assigned.update(alias.asname or alias.name for alias in statement.names if alias.name != "*")
+            return assigned
+        if isinstance(statement, ast.Expr):
+            read_expression(statement.value, assigned)
+            return assigned
+        if isinstance(statement, ast.Assert):
+            read_expression(statement.test, assigned)
+            read_expression(statement.msg, assigned)
+            return assigned
+        # Conservative fallback: inspect reads, then collect simple local writes.
+        read_expression(statement, assigned)
+        for child in ast.walk(statement):
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
+                assigned.add(child.id)
+        return assigned
+
+    initially_assigned = set(params)
+    flow_block(function.body, initially_assigned)
+    return sorted(findings.items(), key=lambda item: item[1])
+
+
 class ASTCodeAuditor(ast.NodeVisitor):
     def __init__(
         self,
@@ -531,27 +889,27 @@ class ASTCodeAuditor(ast.NodeVisitor):
         # 3. Command Injection
         if func_name in ("os.system", "os.popen"):
             self.add_finding(
-                title=f"Command Injection Risk (`{func_name}`)",
-                description=f"Direct shell invocation `{func_name}()` at line {node.lineno} allows shell command injection if arguments contain unescaped user data.",
-                severity=Severity.HIGH,
+                title=f"Potential Command Injection (`{func_name}`)",
+                description=f"`{func_name}()` passes a command string through a shell at line {node.lineno}. This is exploitable only if an attacker can influence the command text.",
+                severity=Severity.MEDIUM,
                 category="Security",
                 line_number=node.lineno,
                 suggested_fix="Use `subprocess.run([...], check=True)` with argument lists instead of shell strings.",
-                root_cause=f"`{func_name}()` invokes the system `/bin/sh` shell to parse and execute commands as raw strings.",
-                potential_impact="Arbitrary shell command execution on host operating system with privileges of the service user.",
+                root_cause=f"`{func_name}()` invokes a shell; the scanner cannot determine from this call alone whether command text is attacker-controlled.",
+                potential_impact="If untrusted input reaches the command string, shell metacharacters could run unintended commands.",
             )
         elif func_name.startswith("subprocess."):
             for kw in node.keywords:
                 if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
                     self.add_finding(
-                        title="Subprocess Invocation with `shell=True`",
-                        description=f"`subprocess` called with `shell=True` at line {node.lineno} enables command injection.",
-                        severity=Severity.HIGH,
+                        title="Potential Command Injection (`shell=True`)",
+                        description=f"`subprocess` uses `shell=True` at line {node.lineno}. Review whether any part of the command contains untrusted input before treating this as exploitable.",
+                        severity=Severity.MEDIUM,
                         category="Security",
                         line_number=node.lineno,
                         suggested_fix="Pass command arguments as an array of strings and remove `shell=True`.",
-                        root_cause="`shell=True` forces process creation through the system shell, evaluating metacharacters (`;`, `&`, `|`).",
-                        potential_impact="Host operating system takeover via parameter tampering.",
+                        root_cause="`shell=True` enables shell parsing, but this call site alone does not prove that an attacker controls the command.",
+                        potential_impact="If attacker-controlled text reaches the command, shell metacharacters could execute additional commands.",
                     )
 
         # 4. SQL Injection
@@ -568,14 +926,15 @@ class ASTCodeAuditor(ast.NodeVisitor):
 
                 if is_dynamic_sql:
                     self.add_finding(
-                        title="SQL Injection via Dynamic Query Construction",
-                        description=f"Query execution at line {node.lineno} interpolates variables into SQL string instead of parameterized parameters.",
-                        severity=Severity.HIGH,
+                        title="Potential SQL Injection: Dynamic Query Construction",
+                        description=(f"The query passed to `{func_name}()` at line {node.lineno} is assembled dynamically. "
+                                     "This becomes an SQL injection vulnerability if any interpolated value can be influenced by untrusted input."),
+                        severity=Severity.MEDIUM,
                         category="Security",
                         line_number=node.lineno,
                         suggested_fix="Use parameterized query placeholders (`?` or `%s`) and pass variables as a tuple to `.execute()`.",
-                        root_cause="SQL statement contains directly interpolated parameters, allowing input values to escape literals and modify SQL grammar.",
-                        potential_impact="Database breach, data exfiltration, unauthorized modification, or authentication bypass.",
+                        root_cause="Dynamic SQL bypasses parameter binding; exploitability depends on whether interpolated values can contain attacker-controlled data.",
+                        potential_impact="If an interpolated value is attacker-controlled, it may alter the query and expose or modify database records.",
                     )
 
         # 5. Resource Leak: open() outside of with statement
@@ -611,7 +970,9 @@ class ASTCodeAuditor(ast.NodeVisitor):
                 if any(kw in name_lower for kw in SECRET_KEYWORDS):
                     if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                         val = node.value.value.strip()
-                        if len(val) >= 8 and not any(p in val.lower() for p in ("todo", "change_me", "dummy", "placeholder", "xxx")):
+                        if (len(val) >= 12
+                                and not any(p in val.lower() for p in ("todo", "change_me", "dummy", "placeholder", "xxx", "example"))
+                                and not _looks_like_placeholder_secret(val)):
                             self.add_finding(
                                 title=f"Hardcoded Secret Credential (`{target.id}`)",
                                 description=f"Potential hardcoded secret or token assigned to `{target.id}` at line {node.lineno}.",
@@ -862,12 +1223,14 @@ class ASTCodeAuditor(ast.NodeVisitor):
                 potential_impact="Decreased readability, hard to unit test isolated steps, increased refactoring effort.",
             )
 
-        # 6. Inconsistent Return Statements
-        returns = [n for n in ast.walk(node) if isinstance(n, ast.Return)]
-        val_returns = [r for r in returns if r.value is not None]
-        none_returns = [r for r in returns if r.value is None]
-        if val_returns and (none_returns or not any(isinstance(s, ast.Return) for s in node.body[-1:])):
-            if len(returns) > len(val_returns) or not any(isinstance(s, ast.Return) for s in node.body[-1:]):
+        # 6. Inconsistent Return Statements (strictly within `node`'s own scope)
+        scope_nodes = _iter_function_scope_nodes(node)
+        is_generator = any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in scope_nodes)
+        if not is_generator:
+            returns = [n for n in scope_nodes if isinstance(n, ast.Return)]
+            val_returns = [r for r in returns if r.value is not None]
+            none_returns = [r for r in returns if r.value is None]
+            if val_returns and (none_returns or not _all_paths_exit(node.body)):
                 self.add_finding(
                     title=f"Inconsistent Return Types in `{node.name}`",
                     description=f"Function `{node.name}` returns values in some paths but returns `None` or falls off end in others.",
@@ -879,7 +1242,7 @@ class ASTCodeAuditor(ast.NodeVisitor):
                     potential_impact="Downstream `AttributeError: 'NoneType' object has no attribute ...` in caller modules.",
                 )
 
-        # 7. Unbound local variables in conditional branches
+        # 7. Local variables that may be read before assignment
         self._audit_unbound_locals(node)
 
         # 8. Missing docstring for public functions
@@ -949,36 +1312,18 @@ class ASTCodeAuditor(ast.NodeVisitor):
                 break
 
     def _audit_unbound_locals(self, fn_node: ast.FunctionDef | ast.AsyncFunctionDef):
-        params = {a.arg for a in fn_node.args.args} | {a.arg for a in fn_node.args.kwonlyargs}
-        if fn_node.args.vararg:
-            params.add(fn_node.args.vararg.arg)
-        if fn_node.args.kwarg:
-            params.add(fn_node.args.kwarg.arg)
-
-        conditional_assigns: dict[str, int] = {}
-        for stmt in fn_node.body:
-            if isinstance(stmt, ast.If) and not stmt.orelse:
-                for child in ast.walk(stmt):
-                    if isinstance(child, ast.Assign):
-                        for tgt in child.targets:
-                            if isinstance(tgt, ast.Name) and tgt.id not in params:
-                                conditional_assigns[tgt.id] = child.lineno
-            elif isinstance(stmt, (ast.Return, ast.Expr, ast.Assign)):
-                for child in ast.walk(stmt):
-                    if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
-                        if child.id in conditional_assigns:
-                            self.add_finding(
-                                title=f"Potentially Unbound Local Variable (`{child.id}`)",
-                                description=f"Variable `{child.id}` is assigned conditionally at line {conditional_assigns[child.id]} but loaded at line {child.lineno} without guaranteed initialization.",
-                                severity=Severity.HIGH,
-                                category="Runtime Error",
-                                line_number=child.lineno,
-                                suggested_fix=f"Initialize `{child.id} = None` before the conditional statement.",
-                                root_cause=f"Variable `{child.id}` is initialized inside an `if` block with no `else` fallback, causing `UnboundLocalError` when condition evaluates to False.",
-                                potential_impact="Production crash with `UnboundLocalError` whenever execution condition evaluates to False.",
-                            )
-                            del conditional_assigns[child.id]
-                            break
+        findings = _find_unbound_local_reads(fn_node)
+        for name, lineno in findings:
+            self.add_finding(
+                title=f"Potentially Unbound Local Variable (`{name}`)",
+                description=f"Local variable `{name}` may be read before it is assigned on every execution path (first unsafe read at line {lineno}).",
+                severity=Severity.HIGH,
+                category="Runtime Error",
+                line_number=lineno,
+                suggested_fix=f"Ensure `{name}` is assigned on every path before this read, or restructure the control flow.",
+                root_cause=f"Python treats `{name}` as local in this function, but at least one path reaches this read before assigning it.",
+                potential_impact=f"Execution can raise `UnboundLocalError` when a path reaches line {lineno} without assigning `{name}`.",
+            )
 
     def visit_ClassDef(self, node: ast.ClassDef):
         methods = [child for child in node.body if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))]
@@ -1076,24 +1421,62 @@ class ASTCodeAuditor(ast.NodeVisitor):
 # =====================================================================
 
 
+def _collect_clone_skip_lines(code: str) -> set[int]:
+    """Return 1-based line numbers for signatures, docstrings, and imports."""
+    skip: set[int] = set()
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return skip
+
+    def _mark_span(start: int | None, end: int | None) -> None:
+        if start and end and end >= start:
+            skip.update(range(start, end + 1))
+
+    def _mark_docstring(body: list[ast.stmt]) -> None:
+        if body and isinstance(body[0], ast.Expr):
+            val = body[0].value
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                _mark_span(body[0].lineno, getattr(body[0], "end_lineno", body[0].lineno))
+
+    _mark_docstring(tree.body)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            _mark_span(node.lineno, getattr(node, "end_lineno", node.lineno))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.body:
+                # Skip multi-line signature/class header lines before body starts
+                header_end = node.body[0].lineno - 1
+                if header_end >= node.lineno:
+                    _mark_span(node.lineno, header_end)
+                _mark_docstring(node.body)
+            else:
+                _mark_span(node.lineno, getattr(node, "end_lineno", node.lineno))
+
+    return skip
+
+
 def detect_code_clones(
     file_sources: dict[str, str],
     downstream_map: dict[str, set[str]],
     min_lines: int = 5,
 ) -> list[dict[str, Any]]:
-    """Detect duplicate blocks of normalized code across all repository files."""
+    """Detect duplicate blocks of normalized executable code across all repository files."""
     line_blocks: dict[str, list[tuple[str, int, int, str]]] = defaultdict(list)
     findings: list[dict[str, Any]] = []
 
     for fpath, code in file_sources.items():
         if not code:
             continue
+        skip_lines = _collect_clone_skip_lines(code)
         lines = code.splitlines()
         norm_lines = []
         raw_line_map = []
         for idx, line in enumerate(lines, start=1):
+            if idx in skip_lines:
+                continue
             stripped = line.strip()
-            # Ignore empty lines, docstrings, imports, single braces/parentheses, or comments
+            # Ignore empty lines, single braces/parentheses, or comments
             if not stripped or stripped.startswith("#") or stripped in (":", ")", "}", "]", "pass"):
                 continue
             norm_lines.append(re.sub(r"\s+", " ", stripped))
@@ -1370,9 +1753,11 @@ def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
                 f"{json.dumps(summary, indent=2)}"
             )
             llm_system = (
-                "Identify ALL bugs across the code. Return ONLY valid JSON matching this schema:\n"
+                "Report only concrete defects supported by the supplied source. Do not infer vulnerabilities from a pattern alone. "
+                "For every finding, quote a short exact source fragment from the stated line in `evidence`; omit findings without direct code evidence. "
+                "Return ONLY valid JSON matching this schema:\n"
                 '{"findings":[{"file_name":string,"title":string,"description":string,"severity":"Low"|"Medium"|"High",'
-                '"category":string,"line_number":int|null,"suggested_fix":string,"root_cause":string,"potential_impact":string,"dependencies":[string]}]}'
+                '"category":string,"line_number":int,"evidence":string,"suggested_fix":string,"root_cause":string,"potential_impact":string,"dependencies":[string]}]}'
             )
             executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             try:
@@ -1389,9 +1774,21 @@ def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
             )
 
             for item in llm_items:
+                file_p = str(item.get("file_name") or "").replace("\\", "/").strip()
+                line_number = item.get("line_number")
+                evidence = str(item.get("evidence") or "").strip()
+                source_lines = file_sources.get(file_p, "").splitlines()
+                # Treat the LLM as a candidate generator, never as proof. Require
+                # a real file, a valid line, and a verbatim source anchor before
+                # adding its result to the user's findings.
+                if (file_p not in file_sources or not isinstance(line_number, int)
+                        or line_number < 1 or line_number > len(source_lines) or not evidence):
+                    continue
+                normalize = lambda value: re.sub(r"\s+", " ", value).strip()
+                if normalize(evidence) not in normalize(source_lines[line_number - 1]):
+                    continue
                 sev_str = str(item.get("severity", "Medium")).capitalize()
                 severity = Severity.HIGH if sev_str == "High" else (Severity.LOW if sev_str == "Low" else Severity.MEDIUM)
-                file_p = item.get("file_name", "unknown.py")
                 downstream = sorted(list(downstream_adj.get(file_p, set())))
                 raw_findings.append(
                     {
@@ -1400,10 +1797,10 @@ def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
                         "description": item.get("description", ""),
                         "severity": severity,
                         "category": item.get("category", "Logic Bug"),
-                        "line_number": item.get("line_number"),
+                        "line_number": line_number,
                         "suggested_fix": item.get("suggested_fix", ""),
                         "root_cause": item.get("root_cause") or "Identified via deep semantic analysis.",
-                        "code_evidence": extract_code_evidence(file_sources.get(file_p, ""), item.get("line_number")),
+                        "code_evidence": extract_code_evidence(file_sources[file_p], line_number),
                         "potential_impact": item.get("potential_impact") or "Runtime defect affecting caller reliability.",
                         "affected_files": [file_p] + downstream,
                         "dependencies": item.get("dependencies", []),
@@ -1414,7 +1811,7 @@ def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
         except Exception:
             fallback_used = True
 
-    # 6. Deduplicate findings
+    # 6. Deduplicate findings and prioritize actionable categories per severity
     deduped: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
     for item in raw_findings:
@@ -1422,6 +1819,8 @@ def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
         if key not in seen_keys:
             seen_keys.add(key)
             deduped.append(item)
+
+    deduped.sort(key=_finding_priority_sort_key)
 
     # 7. Build structured findings with Proposed Code and Structured Dependency Plans
     final_findings: list[DebtFinding] = []
@@ -1437,9 +1836,11 @@ def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
         # Build proposed code fix
         proposed_code = _generate_proposed_code(file_path, source, item, file_sources=file_sources)
 
-        # Build structured remediation plan for Medium and High
+        # Build structured remediation plan for Medium/High issues and any Low issue
+        # that requires manual refactoring (no safe automatic patch).
+        has_safe_auto_patch = bool(proposed_code and proposed_code != source)
         structured_plan = None
-        if severity in (Severity.MEDIUM, Severity.HIGH):
+        if severity in (Severity.MEDIUM, Severity.HIGH) or not has_safe_auto_patch:
             structured_plan = _build_structured_plan(
                 file_path=file_path,
                 severity=severity,
@@ -1493,6 +1894,27 @@ def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
 # =====================================================================
 # Structured Plan & Code Fix Helpers
 # =====================================================================
+
+
+def _finding_priority_sort_key(item: dict[str, Any]) -> tuple[int, int]:
+    """Order findings by severity (High->Medium->Low) and category priority within High/Medium."""
+    severity = item.get("severity")
+    cat = str(item.get("category") or "").strip().lower()
+    sev_rank = 0 if severity == Severity.HIGH else (1 if severity == Severity.MEDIUM else 2)
+
+    if severity == Severity.HIGH:
+        if "security" in cat:
+            cat_rank = 0
+        elif "runtime" in cat:
+            cat_rank = 1
+        else:
+            cat_rank = 2
+    elif severity == Severity.MEDIUM:
+        cat_rank = 0 if "logic" in cat else 1
+    else:
+        cat_rank = 0
+
+    return (sev_rank, cat_rank)
 
 
 def _build_structured_plan(
@@ -1892,12 +2314,120 @@ def _generate_proposed_code(
     # 12. Missing docstring in function or class
     if "Missing Docstring" in title and line_no and 1 <= line_no <= len(lines):
         line = lines[line_no - 1]
-        indent = re.match(r"^\s*", line).group(0) + "    "
-        docstring_line = f'{indent}"""{item["title"]}.\n{indent}"""\n'
-        lines.insert(line_no, docstring_line)
-        return "".join(lines)
+        try:
+            tree = ast.parse(source, filename=file_path)
+        except SyntaxError:
+            tree = None
+        symbol = next(
+            (node for node in ast.walk(tree) if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+             and node.lineno == line_no),
+            None,
+        ) if tree else None
+        docstring = _infer_missing_docstring(symbol)
+        if symbol is not None and docstring:
+            indent = re.match(r"^\s*", line).group(0) + "    "
+            lines.insert(line_no, f'{indent}"""{docstring}"""\n')
+            return "".join(lines)
 
     # Do not present a comment-only change as an automatic repair.
+    return ""
+
+
+def _infer_missing_docstring(symbol: ast.AST | None) -> str:
+    """Infer a short purpose-based docstring from the symbol's own AST evidence."""
+    if isinstance(symbol, ast.ClassDef):
+        methods = [node for node in symbol.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        test_methods = [method for method in methods if method.name.startswith("test_")]
+        if test_methods:
+            calls: dict[str, int] = defaultdict(int)
+            for method in test_methods:
+                for node in ast.walk(method):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    called = _call_tail(node.func)
+                    if (called and not called.startswith(("assert", "test_", "setUp", "tearDown"))
+                            and called not in {"print", "len", "str", "int", "list", "dict", "set", "tuple"}):
+                        calls[called] += 1
+            if calls:
+                subject = sorted(calls, key=lambda name: (-calls[name], name))[0]
+                return f"Tests the behavior of the `{subject}` utility."
+
+            # Test method names still provide a useful purpose when the tested
+            # behavior is asserted through fixtures or direct attribute access.
+            topics = [method.name.removeprefix("test_").replace("_", " ") for method in test_methods]
+            topic = topics[0] if len(set(topics)) == 1 else "the behaviors covered by its test methods"
+            return f"Groups tests for {topic}."
+
+        # Describe classes from the protocols and behavior their methods expose.
+        # Do not depend on repository paths, known class names, or test layout.
+        if methods:
+            method_names = {method.name for method in methods}
+            operations: list[str] = []
+            if "__len__" in method_names:
+                len_method = next(method for method in methods if method.name == "__len__")
+                returns_fixed_value = any(
+                    isinstance(node, ast.Return) and isinstance(node.value, ast.Constant)
+                    and isinstance(node.value.value, (int, float))
+                    for node in ast.walk(len_method)
+                )
+                operations.append("reports a fixed length" if returns_fixed_value else "reports its length")
+            if "tell" in method_names:
+                tell_method = next(method for method in methods if method.name == "tell")
+                raises_error = any(isinstance(node, ast.Raise) for node in ast.walk(tell_method))
+                operations.append("simulates errors when reporting its cursor position" if raises_error else "reports its cursor position")
+            protocol_labels = {
+                "__iter__": "iteration", "__next__": "next-item retrieval",
+                "__getitem__": "item lookup", "__setitem__": "item assignment",
+                "__contains__": "membership checks", "__call__": "callable behavior",
+                "__enter__": "context-manager entry", "__exit__": "context-manager cleanup",
+            }
+            operations.extend(f"supports {label}" for name, label in protocol_labels.items() if name in method_names)
+            standard_operations = {
+                "read": "reading", "write": "writing", "seek": "cursor movement",
+                "close": "resource cleanup", "flush": "flushing buffered data",
+                "get": "value access", "set": "value updates", "save": "persistence",
+                "load": "loading", "parse": "parsing", "validate": "validation",
+                "add": "adding items", "remove": "removing items", "update": "updates",
+            }
+            operations.extend(
+                f"supports {standard_operations[name]}" for name in method_names
+                if name in standard_operations and standard_operations[name] not in operations
+            )
+            if operations:
+                return f"Provides an object that {' and '.join(operations)}."
+
+        public_methods = [method for method in methods if not method.name.startswith("_")]
+        documented_methods = [
+            ast.get_docstring(method).strip().splitlines()[0].rstrip(".")
+            for method in public_methods if ast.get_docstring(method)
+        ]
+        if documented_methods:
+            details = "; ".join(dict.fromkeys(documented_methods[:3]))
+            return f"Provides the `{symbol.name}` interface for {details[0].lower() + details[1:] if len(details) > 1 else details.lower()}."
+
+        # Class names alone rarely explain purpose. Avoid inventing a claim
+        # when there is no behavior in the AST from which to infer one.
+        return ""
+
+    if isinstance(symbol, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        # Infer behavior from return expressions and side-effect calls rather
+        # than assuming every repository uses the same naming conventions.
+        returns = [node.value for node in ast.walk(symbol) if isinstance(node, ast.Return) and node.value is not None]
+        if returns:
+            expr = returns[-1]
+            if isinstance(expr, ast.Call):
+                called = _call_tail(expr.func)
+                if called:
+                    return f"Return the result of `{called}` for the supplied inputs."
+            if isinstance(expr, ast.Compare):
+                return f"Determine whether the supplied values satisfy the condition in `{symbol.name}`."
+            if isinstance(expr, ast.Constant) and isinstance(expr.value, bool):
+                return f"Return whether `{symbol.name}` meets its condition."
+        calls = [_call_tail(node.func) for node in ast.walk(symbol) if isinstance(node, ast.Call)]
+        calls = [name for name in calls if name and not name.startswith("assert")]
+        if calls:
+            action = sorted(set(calls), key=lambda name: (-calls.count(name), name))[0]
+            return f"Coordinate `{action}` as part of `{symbol.name}`."
     return ""
 
 

@@ -1,5 +1,7 @@
 import axios from "axios";
 import type {
+  AIRepairFixRequest,
+  AIRepairFixResponse,
   ComparisonReport,
   ArchitectureReport,
   CodebaseQnAResponse,
@@ -172,7 +174,9 @@ export type LLMStatus = {
   fallback_model: string;
   has_gemini_key: boolean;
   has_openai_key: boolean;
-  active_provider: "gemini" | "openai" | "none";
+  has_ollama?: boolean;
+  ollama_model?: string;
+  active_provider: "gemini" | "openai" | "ollama" | "none";
 };
 
 export async function getLLMStatus(): Promise<LLMStatus> {
@@ -182,5 +186,10 @@ export async function getLLMStatus(): Promise<LLMStatus> {
 
 export async function setGeminiApiKey(apiKey: string): Promise<LLMStatus> {
   const { data } = await api.post<LLMStatus>("/api/llm/gemini-key", { api_key: apiKey.trim() });
+  return data;
+}
+
+export async function generateAiGuidedFix(payload: AIRepairFixRequest): Promise<AIRepairFixResponse> {
+  const { data } = await api.post<AIRepairFixResponse>("/api/repair/ai-fix", payload);
   return data;
 }

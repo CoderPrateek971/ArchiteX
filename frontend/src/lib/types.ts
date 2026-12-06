@@ -295,6 +295,7 @@ export type RepairApplyRequest = {
   approval: boolean;
   original_code_hash?: string | null;
   expected_original_code?: string | null;
+  line_number?: number | null;
   rename_symbol_from?: string | null;
   rename_symbol_to?: string | null;
 };
@@ -390,4 +391,36 @@ export type ComparisonReport = {
   evaluations: ModelEvaluationScore[];
   winning_model: string;
   recommendation_reason: string;
+};
+
+export type GuidedInstructionStep = {
+  phase?: string;
+  title: string;
+  instruction: string;
+  reason?: string;
+  risk?: string;
+};
+
+export type AIRepairFixRequest = {
+  file_path: string;
+  issue_title: string;
+  issue_description?: string;
+  root_cause?: string;
+  suggested_fix?: string;
+  line_number?: number | null;
+  source_code: string;
+  downstream_files?: string[];
+  instruction_mode?: boolean;
+};
+
+export type AIRepairFixResponse = {
+  success: boolean;
+  proposed_code: string;
+  updated_snippet: string;
+  target_line_range: string;
+  explanation: string;
+  instructions?: GuidedInstructionStep[];
+  model_used: string;
+  fallback_used: boolean;
+  error?: string | null;
 };
