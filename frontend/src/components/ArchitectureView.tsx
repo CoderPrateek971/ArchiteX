@@ -7,11 +7,9 @@ import {
   Workflow,
   Search,
   Cpu,
-  Database,
-  ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import type { ArchitectureReport, FileResponsibility } from "../lib/types";
+import type { ArchitectureReport } from "../lib/types";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 
 type Props = {
@@ -102,6 +100,11 @@ export default function ArchitectureView({
                 {report.model_used && (
                   <span className="arch-ai-tag">
                     <Sparkles size={11} /> {report.model_used}
+                  </span>
+                )}
+                {report.fallback_used && !report.model_used && (
+                  <span className="arch-ai-tag" title="Generated from scanned files and dependency relationships">
+                    <FileCode size={11} /> Code-derived summary
                   </span>
                 )}
               </div>

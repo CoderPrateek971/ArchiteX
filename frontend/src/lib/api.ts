@@ -1,14 +1,32 @@
 import axios from "axios";
 import type {
+  AIRepairFixRequest,
+  AIRepairFixResponse,
+  ComparisonReport,
   ArchitectureReport,
   CodebaseQnAResponse,
   DebtReport,
   GraphPayload,
   LedgerEntry,
   LedgerLogRequest,
+  ModelProfile,
+  OptimizationStrategy,
+  RouterResponse,
+  TaskType,
   OnboardingDocResponse,
+  RepairApplyRequest,
+  RepairApplyResult,
 } from "./types";
 
+// =====================================================================
+// Common API Client — Ownership Map (All Members)
+//   - Nishtha (Modules 1 & 2): uploadRepo, cloneRepo, downloadUpdatedWorkspace, deleteWorkspace,
+//                              explainArchitecture, generateOnboarding, askCodebase
+//   - Prateek (Modules 3, 4 & 5): analyzeDebt, fetchRouterModels, routerGenerate, routerCompare
+//   - Rayna (Modules 6 & 7): applyAutomaticRepair, fetchLedger, logLedgerChange, rollbackLedgerChange
+// =====================================================================
+
+// [Common | All Members] Shared Axios client & error formatter
 const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
 export const api = axios.create({
@@ -28,6 +46,7 @@ export function errorMessage(error: unknown): string {
   return "Something went wrong.";
 }
 
+// --- [Nishtha | Module 1] Repository Ingestion & Workspace Export ---
 export async function uploadRepo(file: File): Promise<GraphPayload> {
   const form = new FormData();
   form.append("file", file);
@@ -43,11 +62,27 @@ export async function cloneRepo(url: string, branch?: string): Promise<GraphPayl
   return data;
 }
 
+export async function downloadUpdatedWorkspace(workspaceId: string): Promise<void> {
+  const { data } = await api.get<Blob>(`/api/workspace/${encodeURIComponent(workspaceId)}/download`, {
+    responseType: "blob",
+  });
+  const url = URL.createObjectURL(data);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = "architex-updated-project.zip";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// --- [Prateek | Module 3] Technical Debt Analysis ---
 export async function analyzeDebt(graph: GraphPayload): Promise<DebtReport> {
   const { data } = await api.post<DebtReport>("/api/analyze-debt", graph);
   return data;
 }
 
+// --- [Rayna | Module 7] Audit Ledger History & Conflict-Checked Rollback ---
 export async function fetchLedger(): Promise<LedgerEntry[]> {
   const { data } = await api.get<LedgerEntry[]>("/api/ledger");
   return data;
@@ -66,6 +101,46 @@ export async function rollbackLedgerChange(id: number, workspaceRoot?: string): 
   return data;
 }
 
+// =====================================================================
+// [Rayna | Module 6] Automatic Repair Engine API
+// =====================================================================
+
+export async function applyAutomaticRepair(payload: RepairApplyRequest): Promise<RepairApplyResult> {
+  const { data } = await api.post<RepairApplyResult>("/api/repair/apply", payload);
+  return data;
+}
+
+// =====================================================================
+// [Prateek | Module 4] Multi-Model AI Router API
+// =====================================================================
+
+export async function fetchRouterModels(): Promise<ModelProfile[]> {
+  const { data } = await api.get<ModelProfile[]>("/api/router/models");
+  return data;
+}
+
+export async function routerGenerate(payload: {
+  prompt: string;
+  system?: string;
+  task_type?: TaskType;
+  strategy?: OptimizationStrategy;
+  override_model?: string;
+}): Promise<RouterResponse> {
+  const { data } = await api.post<RouterResponse>("/api/router/generate", payload);
+  return data;
+}
+
+export async function routerCompare(payload: {
+  prompt: string;
+  candidate_models?: string[];
+  system?: string;
+  strategy?: OptimizationStrategy;
+}): Promise<ComparisonReport> {
+  const { data } = await api.post<ComparisonReport>("/api/router/compare", payload);
+  return data;
+}
+
+// --- [Nishtha | Modules 1 & 2] Workspace Cleanup & Architecture / Onboarding / Q&A ---
 export async function deleteWorkspace(workspaceId: string): Promise<void> {
   try {
     await api.delete(`/api/workspace/${workspaceId}`);
@@ -92,13 +167,16 @@ export async function askCodebase(question: string, graph: GraphPayload): Promis
   return data;
 }
 
+// --- [Shared | Prateek M4 & Nishtha M2] LLM Provider Status & Gemini API Key ---
 export type LLMStatus = {
   connected: boolean;
   primary_model: string;
   fallback_model: string;
   has_gemini_key: boolean;
   has_openai_key: boolean;
-  active_provider: "gemini" | "openai" | "none";
+  has_ollama?: boolean;
+  ollama_model?: string;
+  active_provider: "gemini" | "openai" | "ollama" | "none";
 };
 
 export async function getLLMStatus(): Promise<LLMStatus> {
@@ -108,5 +186,10 @@ export async function getLLMStatus(): Promise<LLMStatus> {
 
 export async function setGeminiApiKey(apiKey: string): Promise<LLMStatus> {
   const { data } = await api.post<LLMStatus>("/api/llm/gemini-key", { api_key: apiKey.trim() });
+  return data;
+}
+
+export async function generateAiGuidedFix(payload: AIRepairFixRequest): Promise<AIRepairFixResponse> {
+  const { data } = await api.post<AIRepairFixResponse>("/api/repair/ai-fix", payload);
   return data;
 }

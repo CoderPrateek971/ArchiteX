@@ -1,5 +1,9 @@
+import ast
+import concurrent.futures
+import json
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -38,6 +42,7 @@ try:
     litellm.telemetry = False
     litellm.suppress_debug_info = True
     LITELLM_AVAILABLE = True
+except Exception:
 except Exception:
     completion = None
     APIConnectionError = Exception
@@ -165,7 +170,9 @@ PRIMARY_MODEL, FALLBACK_MODEL = _resolve_models()
 def generate_completion(
     prompt: str,
     *,
-    system: str | None = None,
+    system: Optional[str] = None,
+    task_type: Optional[TaskType] = None,
+    strategy: OptimizationStrategy = OptimizationStrategy.BALANCED,
     json_mode: bool = False,
 ) -> dict:
     """Call the primary model, then fall back if it fails, returns empty, or is rate-limited."""
@@ -228,7 +235,7 @@ def _complete(model: str, messages: list[dict], json_mode: bool = False):
 def _unpack(response, model: str, fallback_used: bool) -> dict:
     content = response.choices[0].message.content or ""
     return {
-        "content": content,
-        "model": model,
-        "fallback_used": fallback_used,
+        "content": resp.content,
+        "model": resp.model,
+        "fallback_used": resp.fallback_used,
     }

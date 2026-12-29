@@ -1,4 +1,3 @@
-import React from "react";
 import { Box, FileCode, Package, Workflow } from "lucide-react";
 import { Handle, Position, type NodeProps } from "reactflow";
 import type { GraphNodeData } from "../lib/types";
@@ -28,7 +27,7 @@ const KIND_CONFIG: Record<
   module: {
     icon: Package,
     borderLeft: "var(--text-muted)",
-    chipBg: "rgba(255, 255, 255, 0.08)",
+    chipBg: "var(--graph-chip-muted-bg)",
     chipColor: "var(--text-secondary)",
   },
 };

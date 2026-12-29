@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   MessageSquare,
   Send,
@@ -15,6 +16,7 @@ import type { CodebaseQnAResponse, GraphPayload } from "../lib/types";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 
 type Props = {
+  theme: "dark" | "light";
   open: boolean;
   onClose: () => void;
   graph: GraphPayload | null;
@@ -31,6 +33,7 @@ const QUICK_PROMPTS = [
 ];
 
 export default function CodebaseChatDrawer({
+  theme,
   open,
   onClose,
   graph,
@@ -40,6 +43,7 @@ export default function CodebaseChatDrawer({
   const [history, setHistory] = useState<QAItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [modelNotice, setModelNotice] = useState<string | null>(null);
 
   // Gemini API Key state
   const [llmStatus, setLlmStatus] = useState<LLMStatus | null>(null);
@@ -53,6 +57,12 @@ export default function CodebaseChatDrawer({
       void fetchStatus();
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!modelNotice) return;
+    const timer = window.setTimeout(() => setModelNotice(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [modelNotice]);
 
   const fetchStatus = async () => {
     try {
@@ -85,8 +95,6 @@ export default function CodebaseChatDrawer({
     }
   };
 
-  if (!open) return null;
-
   const handleAsk = async (qText: string) => {
     const cleanQ = qText.trim();
     if (!cleanQ || !graph) return;
@@ -98,15 +106,31 @@ export default function CodebaseChatDrawer({
     try {
       const response = await askCodebase(cleanQ, graph);
       setHistory((prev) => [response, ...prev]);
-    } catch (err) {
-      setError(errorMessage(err));
+      setModelNotice(response.fallback_used
+        ? response.model_used === "architex-local-engine"
+          ? "Gemini is unavailable. Showing the local codebase answer."
+          : "The primary model is unavailable. Showing a fallback answer."
+        : null);
+    } catch {
+      setModelNotice("The AI service could not be reached. Please try again.");
     } finally {
       setLoading(false);
     }
   };
 
-  return (
-    <div className="chat-drawer-backdrop" onClick={onClose}>
+  useEffect(() => {
+    if (!open) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  return createPortal((
+    <div className={`chat-drawer-backdrop ${theme === "light" ? "theme-light" : ""}`} onClick={onClose}>
       <div className="chat-drawer" onClick={(e) => e.stopPropagation()}>
         {/* Drawer Header */}
         <div className="chat-drawer-header">
@@ -117,12 +141,12 @@ export default function CodebaseChatDrawer({
             <div>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <h3 className="drawer-title">Codebase Intelligence Q&A</h3>
-                {llmStatus?.has_gemini_key ? (
+                {llmStatus?.active_provider === "gemini" ? null : llmStatus?.has_gemini_key ? (
                   <span
-                    className="llm-pill connected"
-                    title={`Connected via ${llmStatus.primary_model}`}
+                    className="llm-pill warning"
+                    title={`Gemini key is configured; codebase Q&A currently uses ${llmStatus.primary_model}`}
                   >
-                    <Sparkles size={10} /> Gemini Active
+                    <Key size={10} /> Gemini Key Saved
                   </span>
                 ) : (
                   <button
@@ -189,7 +213,7 @@ export default function CodebaseChatDrawer({
               </button>
             </div>
             <p className="gemini-key-hint">
-              Saved securely to <code>backend/.env</code> as <code>GEMINI_API_KEY</code> and activates Gemini 1.5 Flash for your chatbot.
+              Saved to the backend environment as <code>GEMINI_API_KEY</code>. Codebase questions use the configured Gemini model, with a local fallback if Gemini is unavailable.
             </p>
           </form>
         )}
@@ -213,6 +237,12 @@ export default function CodebaseChatDrawer({
             ))}
           </div>
         </div>
+
+        {modelNotice && (
+          <div className="chat-model-toast" role="status" aria-live="polite">
+            {modelNotice}
+          </div>
+        )}
 
         {/* Chat History Container */}
         <div className="chat-history-container">
@@ -246,8 +276,15 @@ export default function CodebaseChatDrawer({
                 <div className="qa-answer-header">
                   <span className="qa-label text-cyan">A:</span>
                   {item.model_used && (
-                    <span className="arch-ai-tag">
-                      <Sparkles size={11} /> {item.model_used}
+                    <span
+                      className="arch-ai-tag"
+                      title={item.model_used === "architex-local-engine"
+                        ? "Local AST answer"
+                        : `Gemini answer${item.model_used ? ` (${item.model_used})` : ""}`}
+                      aria-label={item.model_used === "architex-local-engine" ? "Local AST answer" : "Gemini answer"}
+                    >
+                      <Sparkles size={11} />
+                      {item.model_used === "architex-local-engine" ? "LA" : "GA"}
                     </span>
                   )}
                 </div>
@@ -308,5 +345,5 @@ export default function CodebaseChatDrawer({
         </form>
       </div>
     </div>
-  );
+  ), document.body);
 }

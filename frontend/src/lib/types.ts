@@ -1,3 +1,11 @@
+// =====================================================================
+// Common Frontend Contracts — Ownership Map (All Members)
+//   - Nishtha (Modules 1 & 2): Knowledge Graph, Scanning, Explainer & Q&A Types
+//   - Prateek (Modules 3, 4 & 5): Debt Detection, Guided Repair & AI Router Types
+//   - Rayna (Modules 6 & 7): Automatic Repair Engine & Audit Ledger Types
+// =====================================================================
+
+// --- [Nishtha | Modules 1 & 2] Ingestion, Knowledge Graph & Codebase Explainer Types ---
 export type NodeKind = "file" | "class" | "function" | "module";
 
 export type GraphNodeData = {
@@ -116,6 +124,7 @@ export type CodebaseQnAResponse = {
   relevant_symbols: string[];
   model_used?: string | null;
   fallback_used?: boolean;
+  fallback_reason?: string | null;
 };
 
 export type GraphPayload = {
@@ -129,6 +138,7 @@ export type GraphPayload = {
   git_info?: GitInfo;
 };
 
+// --- [Prateek | Modules 3 & 5] Technical Debt Analyzer & Guided Repair Planner Types ---
 export type Severity = "Low" | "Medium" | "High";
 
 export type RemediationStep = {
@@ -137,6 +147,49 @@ export type RemediationStep = {
   file_name: string;
   action: string;
   details: string;
+};
+
+export type RepairActionType =
+  | "CONTRACT_VERIFICATION"
+  | "CORE_REMEDIATION"
+  | "CALLER_MIGRATION"
+  | "TEST_VALIDATION";
+
+export type RepairStep = {
+  order: number;
+  file_path: string;
+  phase_name: string;
+  action_type: RepairActionType;
+  action_title: string;
+  description: string;
+  proposed_code: string;
+  diff_summary: string;
+  reasoning: string;
+  potential_risks: string;
+  status: "pending" | "applied" | "verified";
+};
+
+export type DownstreamImpact = {
+  file_path: string;
+  depth: number;
+  relationship: string;
+  symbols_used: string[];
+  risk_level: "High" | "Medium" | "Low";
+};
+
+export type GuidedRepairPlan = {
+  finding_id: string;
+  target_file: string;
+  severity: string;
+  issue_title: string;
+  root_cause: string;
+  knowledge_graph_path: string[];
+  blast_radius: string;
+  downstream_impacts: DownstreamImpact[];
+  ordered_steps: RepairStep[];
+  architectural_reasoning: string;
+  potential_risks: string[];
+  test_validation_command: string;
 };
 
 export type StructuredRemediationPlan = {
@@ -167,6 +220,10 @@ export type DebtFinding = {
   line_number?: number | null;
   dependencies?: string[];
   suggested_fix: string;
+  root_cause?: string;
+  code_evidence?: string;
+  potential_impact?: string;
+  affected_files?: string[];
   proposed_code?: string | null;
   patch?: LinePatch | null;
   structured_plan?: StructuredRemediationPlan | null;
@@ -186,8 +243,9 @@ export type DebtReport = {
   };
 };
 
+// --- [Rayna | Module 7] Change History, Attribution & Rollback Ledger Types ---
 export type LedgerChangedBy = "AI" | "User";
-export type LedgerStatus = "active" | "rolled_back";
+export type LedgerStatus = "active" | "rolled_back" | "failed";
 export type LedgerSeverity = "low" | "medium" | "high";
 
 export type LedgerEntry = {
@@ -196,10 +254,22 @@ export type LedgerEntry = {
   file_path: string;
   previous_code: string;
   new_code: string;
-  severity: LedgerSeverity;
-  changed_by: LedgerChangedBy;
+  severity: LedgerSeverity | string;
+  changed_by: LedgerChangedBy | string;
   details?: string;
-  status: LedgerStatus;
+  issue_id?: string | null;
+  validation_result?: string | null;
+  status: LedgerStatus | string;
+  rollback_ref?: number | null;
+  before_hash?: string | null;
+  after_hash?: string | null;
+  file_changes?: Array<{
+    file_path: string;
+    previous_code: string;
+    new_code: string;
+    before_hash?: string;
+    after_hash?: string;
+  }> | null;
 };
 
 export type LedgerLogRequest = {
@@ -207,8 +277,11 @@ export type LedgerLogRequest = {
   previous_code: string;
   new_code: string;
   severity: string;
-  changed_by: LedgerChangedBy;
+  changed_by: LedgerChangedBy | string;
   details?: string;
+  issue_id?: string;
+  validation_result?: string;
+  record_only?: boolean;
   workspace_root?: string;
   patch?: LinePatch | null;
   apply_to_disk?: boolean;

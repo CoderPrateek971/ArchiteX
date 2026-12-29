@@ -1,4 +1,7 @@
 import ast
+import builtins
+import hashlib
+import importlib
 import json
 import logging
 import os
@@ -58,6 +61,10 @@ class DebtFinding(BaseModel):
     line_number: int | None = None
     dependencies: list[str] = Field(default_factory=list)
     suggested_fix: str
+    root_cause: str = ""
+    code_evidence: str = ""
+    potential_impact: str = ""
+    affected_files: list[str] = Field(default_factory=list)
     proposed_code: str | None = None
     patch: LinePatch | None = None
     structured_plan: StructuredRemediationPlan | None = None
@@ -125,6 +132,9 @@ class _FallbackStructuralAuditor(ast.NodeVisitor):
         category: str,
         line_number: int | None,
         suggested_fix: str,
+        root_cause: str,
+        potential_impact: str,
+        end_line: int | None = None,
         dependencies: list[str] | None = None,
     ) -> None:
         self.findings.append(
@@ -976,6 +986,93 @@ def _run_llm_debt_analysis(
 # =====================================================================
 
 
+def _collect_external_function_callers(
+    payload: GraphPayload,
+    parsed_trees: dict[str, ast.AST],
+    upstream_adj: dict[str, set[str]],
+) -> dict[str, dict[str, set[str]]]:
+    """
+    Map target_file -> {func_or_qual_name -> set of external caller file paths}.
+    Uses both graph `calls` edges and cross-file AST import/call inspection.
+    """
+    external_callers: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+
+    node_info_by_id: dict[str, tuple[str, str]] = {}
+    for node in payload.nodes:
+        data = node.get("data") or {}
+        path = data.get("path") or ""
+        label = data.get("label") or ""
+        if path:
+            node_info_by_id[node["id"]] = (path, label)
+
+    # 1. Graph `calls` edges emitted by ast_parser
+    for edge in payload.edges:
+        kind = (edge.get("data") or {}).get("kind") or edge.get("label") or ""
+        if kind != "calls":
+            continue
+        src_info = node_info_by_id.get(edge.get("source", ""))
+        dst_info = node_info_by_id.get(edge.get("target", ""))
+        if not src_info or not dst_info:
+            continue
+        caller_path, _ = src_info
+        callee_path, callee_label = dst_info
+        if caller_path and callee_path and caller_path != callee_path and callee_label:
+            external_callers[callee_path][callee_label].add(caller_path)
+            external_callers[callee_path][callee_label.split(".")[-1]].add(caller_path)
+
+    # 2. Index defined function/method names and module stems per file
+    defined_funcs: dict[str, set[str]] = defaultdict(set)
+    module_to_file: dict[str, str] = {}
+    for fpath, tree in parsed_trees.items():
+        mod_rel = fpath[:-3] if fpath.endswith(".py") else fpath
+        if mod_rel.endswith("/__init__"):
+            mod_rel = mod_rel[: -len("/__init__")]
+        dotted = mod_rel.replace("/", ".")
+        module_to_file[dotted] = fpath
+        module_to_file.setdefault(Path(fpath).stem, fpath)
+
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                defined_funcs[fpath].add(node.name)
+
+    # 3. Inspect imports & calls in every other parsed file
+    for caller_path, caller_tree in parsed_trees.items():
+        imported_targets = set(upstream_adj.get(caller_path, set()))
+        imported_symbols_for: dict[str, set[str]] = defaultdict(set)
+        called_names: set[str] = set()
+
+        for node in ast.walk(caller_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    target = module_to_file.get(alias.name) or module_to_file.get(alias.name.split(".")[-1])
+                    if target and target != caller_path:
+                        imported_targets.add(target)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                target = module_to_file.get(node.module) or module_to_file.get(node.module.split(".")[-1])
+                if target and target != caller_path:
+                    imported_targets.add(target)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            imported_symbols_for[target].add(alias.name)
+            elif isinstance(node, ast.Call):
+                tail = _call_tail(node.func)
+                if tail:
+                    called_names.add(tail)
+
+        for target_file in imported_targets:
+            if target_file == caller_path:
+                continue
+            target_defs = defined_funcs.get(target_file, set())
+            for sym in imported_symbols_for.get(target_file, ()):
+                if sym in target_defs:
+                    external_callers[target_file][sym].add(caller_path)
+            for called in called_names:
+                if called in target_defs:
+                    external_callers[target_file][called].add(caller_path)
+
+    return external_callers
+
+
 def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
     """Analyze a repository graph using the configured LLM, with an AST structural fallback."""
     payload = graph if isinstance(graph, GraphPayload) else GraphPayload.model_validate(graph)
@@ -1024,6 +1121,7 @@ def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
             continue
         try:
             parsed_trees[file_path] = ast.parse(source, filename=file_path)
+            parsed_trees[file_path] = ast.parse(source, filename=file_path)
         except SyntaxError as exc:
             syntax_errors.append(
                 {
@@ -1034,6 +1132,10 @@ def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
                     "category": "Syntax Error",
                     "line_number": exc.lineno,
                     "suggested_fix": f"Correct syntax near line {exc.lineno}: {exc.text or exc.msg}.",
+                    "root_cause": f"Invalid Python syntax at line {exc.lineno} violating language grammar ({exc.msg}).",
+                    "code_evidence": extract_code_evidence(source, exc.lineno),
+                    "potential_impact": "Uncaught SyntaxError prevents module compilation and halts program startup.",
+                    "affected_files": [file_path] + all_downstream,
                     "dependencies": [],
                 }
             )
@@ -1122,7 +1224,7 @@ def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
         patch_obj = LinePatch(**item["patch"]) if isinstance(item.get("patch"), dict) else None
 
         structured_plan = None
-        if severity in (Severity.MEDIUM, Severity.HIGH):
+        if severity in (Severity.MEDIUM, Severity.HIGH) or not has_safe_auto_patch:
             structured_plan = _build_structured_plan(
                 file_path=file_path,
                 severity=severity,
@@ -1130,6 +1232,9 @@ def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
                 proposed_code=proposed_code or "",
                 upstream=upstream,
                 downstream=downstream,
+                nodes=payload.nodes,
+                edges=payload.edges,
+                file_sources=file_sources,
             )
 
         final_findings.append(
@@ -1143,6 +1248,10 @@ def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
                 line_number=item.get("line_number"),
                 dependencies=item.get("dependencies") or upstream,
                 suggested_fix=item["suggested_fix"],
+                root_cause=item.get("root_cause", ""),
+                code_evidence=item.get("code_evidence", ""),
+                potential_impact=item.get("potential_impact", ""),
+                affected_files=item.get("affected_files") or ([file_path] + downstream),
                 proposed_code=proposed_code,
                 patch=patch_obj,
                 structured_plan=structured_plan,
@@ -1171,6 +1280,27 @@ def analyze_debt(graph: dict[str, Any] | GraphPayload) -> DebtReport:
 # =====================================================================
 
 
+def _finding_priority_sort_key(item: dict[str, Any]) -> tuple[int, int]:
+    """Order findings by severity (High->Medium->Low) and category priority within High/Medium."""
+    severity = item.get("severity")
+    cat = str(item.get("category") or "").strip().lower()
+    sev_rank = 0 if severity == Severity.HIGH else (1 if severity == Severity.MEDIUM else 2)
+
+    if severity == Severity.HIGH:
+        if "security" in cat:
+            cat_rank = 0
+        elif "runtime" in cat:
+            cat_rank = 1
+        else:
+            cat_rank = 2
+    elif severity == Severity.MEDIUM:
+        cat_rank = 0 if "logic" in cat else 1
+    else:
+        cat_rank = 0
+
+    return (sev_rank, cat_rank)
+
+
 def _build_structured_plan(
     file_path: str,
     severity: Severity,
@@ -1178,6 +1308,9 @@ def _build_structured_plan(
     proposed_code: str,
     upstream: list[str],
     downstream: list[str],
+    nodes: list[dict[str, Any]] | None = None,
+    edges: list[dict[str, Any]] | None = None,
+    file_sources: dict[str, str] | None = None,
 ) -> StructuredRemediationPlan:
     steps: list[RemediationStep] = []
     ai_steps = item.get("remediation_steps")
@@ -1206,8 +1339,21 @@ def _build_structured_plan(
     blast_radius = item.get("blast_radius") or (
         f"High risk: Affects {len(downstream)} downstream dependent files ({', '.join(downstream[:3])})"
         if len(downstream) > 1
-        else (f"Moderate: Affects `{downstream[0]}`" if downstream else "Isolated to target file")
+        else (f"Moderate: Affects `{downstream[0]}`" if downstream else "Isolated to target file: No downstream consumers")
     )
+
+    guided_plan = None
+    try:
+        from services.repair_planner import generate_guided_repair_plan
+        guided_plan = generate_guided_repair_plan(
+            finding=item,
+            nodes=nodes or [],
+            edges=edges or [],
+            file_sources=file_sources or {},
+            proposed_code=proposed_code,
+        )
+    except Exception as e:
+        logger.warning("Failed to generate guided repair plan: %s", e)
 
     return StructuredRemediationPlan(
         target_file=file_path,
@@ -1219,6 +1365,7 @@ def _build_structured_plan(
         proposed_code=proposed_code,
         diff_summary=f"Fixes {item['title']}: {item['suggested_fix']}",
         blast_radius=blast_radius,
+        guided_plan=guided_plan,
     )
 
 
