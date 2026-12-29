@@ -360,6 +360,11 @@ export default function App() {
   const [fileName, setFileName] = useState<string | null>(null);
   const [graph, setGraph] = useState<GraphPayload | null>(null);
   const [findings, setFindings] = useState<DebtFinding[]>([]);
+  const [debtMeta, setDebtMeta] = useState<{
+    model?: string | null;
+    fallbackUsed: boolean;
+    fallbackReason?: string | null;
+  } | null>(null);
   const [tab, setTab] = useState<Severity>("High");
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [activeFinding, setActiveFinding] = useState<DebtFinding | null>(null);
@@ -455,7 +460,7 @@ export default function App() {
             <div className="experience-brand">
               <span className="brand-icon"><Workflow size={22} /></span>
               <div>
-              <h1>ArchiteX</h1>
+                <h1>ArchiteX</h1>
                 <p>Python project tools</p>
               </div>
             </div>
@@ -505,12 +510,18 @@ export default function App() {
     setLoadingArch(true);
     setOnboardingDoc(null);
     setSelectedNode(null);
+    setDebtMeta(null);
 
     // 1. Analyze Debt
     try {
       const report = await analyzeDebt(nextGraph);
       const incoming = report.findings || [];
       setFindings(incoming);
+      setDebtMeta({
+        model: report.model,
+        fallbackUsed: Boolean(report.fallback_used),
+        fallbackReason: report.fallback_reason,
+      });
 
       // Auto-switch to tab with findings if current tab is empty
       if (incoming.length > 0) {
@@ -554,6 +565,7 @@ export default function App() {
     folderPromptDeclinedRef.current = false;
     setRememberedSourceDirectory(null);
     setFindings([]);
+    setDebtMeta(null);
     setSelectedPath(null);
     setActiveFinding(null);
 
@@ -570,42 +582,42 @@ export default function App() {
 
   // [Rayna | Modules 6 & 7] Local folder write-back helpers for Auto-Repair & Rollback
   async function verifyLinkedSourceFile(
-  root: SourceDirectory,
-  relativePath: string,
-  expectedOriginal: string,
-  proposedCode: string,
-  finding: DebtFinding,
-): Promise<void> {
-  try {
-    const target = await resolveLinkedFileHandle(root, relativePath, "The target file path is not safe to read.");
-    const current = await (await target.getFile()).text();
-    mergeRepairIntoLinkedSource(expectedOriginal, proposedCode, current, finding);
-  } catch (err) {
-    if (err instanceof Error && (err.message.includes("changed since") || err.message.includes("folder access") || err.message.includes("not safe to read") || err.message.includes("Could not safely identify"))) throw err;
-    if (err instanceof DOMException && err.name === "NotAllowedError") {
-      throw new Error("Chrome blocked access to this folder. Reset file access for localhost:3000 in Site settings, reload, and link the folder again.");
+    root: SourceDirectory,
+    relativePath: string,
+    expectedOriginal: string,
+    proposedCode: string,
+    finding: DebtFinding,
+  ): Promise<void> {
+    try {
+      const target = await resolveLinkedFileHandle(root, relativePath, "The target file path is not safe to read.");
+      const current = await (await target.getFile()).text();
+      mergeRepairIntoLinkedSource(expectedOriginal, proposedCode, current, finding);
+    } catch (err) {
+      if (err instanceof Error && (err.message.includes("changed since") || err.message.includes("folder access") || err.message.includes("not safe to read") || err.message.includes("Could not safely identify"))) throw err;
+      if (err instanceof DOMException && err.name === "NotAllowedError") {
+        throw new Error("Chrome blocked access to this folder. Reset file access for localhost:3000 in Site settings, reload, and link the folder again.");
+      }
+      throw new Error(`Could not find ${relativePath} in the selected folder. Choose the extracted ${fileName || "project"} folder.`);
     }
-    throw new Error(`Could not find ${relativePath} in the selected folder. Choose the extracted ${fileName || "project"} folder.`);
   }
-}
 
-async function ensureDirectoryWriteAccess(directory: SourceDirectory): Promise<void> {
-  const options = { mode: "readwrite" as const };
-  if (await directory.queryPermission?.(options) === "granted") return;
-  const permission = await directory.requestPermission?.(options);
-  if (permission !== "granted") {
-    throw new Error("Chrome denied write access. Reset file access for localhost:3000 in Site settings, reload the page, then link the project folder again.");
+  async function ensureDirectoryWriteAccess(directory: SourceDirectory): Promise<void> {
+    const options = { mode: "readwrite" as const };
+    if (await directory.queryPermission?.(options) === "granted") return;
+    const permission = await directory.requestPermission?.(options);
+    if (permission !== "granted") {
+      throw new Error("Chrome denied write access. Reset file access for localhost:3000 in Site settings, reload the page, then link the project folder again.");
+    }
   }
-}
 
-async function linkedFileExists(root: SourceDirectory, relativePath: string): Promise<boolean> {
-  try {
-    await resolveLinkedFileHandle(root, relativePath, "Invalid path");
-    return true;
-  } catch {
-    return false;
+  async function linkedFileExists(root: SourceDirectory, relativePath: string): Promise<boolean> {
+    try {
+      await resolveLinkedFileHandle(root, relativePath, "Invalid path");
+      return true;
+    } catch {
+      return false;
+    }
   }
-}
 
   // [Nishtha | Module 1] Git repository clone handler
   async function handleGitClone(e: React.FormEvent) {
@@ -621,6 +633,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
     folderPromptDeclinedRef.current = false;
     setRememberedSourceDirectory(null);
     setFindings([]);
+    setDebtMeta(null);
     setSelectedPath(null);
     setActiveFinding(null);
 
@@ -643,6 +656,7 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
     setGraph(null);
     setFileName(null);
     setFindings([]);
+    setDebtMeta(null);
     setSelectedPath(null);
     setActiveFinding(null);
     setSelectedNode(null);
@@ -821,110 +835,46 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
     }
     setAutoSolvingId(findingKey);
 
-    try {
-      const hadLinkedDir = Boolean(linkedSourceDirectoryRef.current || linkedSourceDirectory);
-      const sourceDirectory = await chooseSourceDirectoryForRepair(cleanFileName);
-      let canWriteToLinkedDir = false;
-      let localSkipNote = "";
+    const proposedCode =
+      finding.proposed_code ||
+      (finding.structured_plan ? finding.structured_plan.proposed_code : "") ||
+      "";
+    const hasAutoPatch = Boolean(finding.patch || proposedCode.trim());
 
-      if (sourceDirectory) {
-        try {
-          if (isFunctionRename) {
-            assertRepairTargetUnchanged(originalCode, await (await resolveLinkedFileHandle(
-              sourceDirectory,
-              cleanFileName,
-              "The target file path is not safe to read.",
-            )).getFile().then((file) => file.text()), finding);
-          } else {
-            await verifyLinkedSourceFile(sourceDirectory, cleanFileName, originalCode, proposedCode, finding);
-          }
-          setRememberedSourceDirectory(sourceDirectory);
-          canWriteToLinkedDir = true;
-        } catch (verifyError) {
-          // Keep previously linked folder intact unless first-time selection didn't contain project files at all.
-          if (!hadLinkedDir && !(await linkedFileExists(sourceDirectory, cleanFileName))) {
-            setRememberedSourceDirectory(null);
-          }
-          localSkipNote = verifyError instanceof Error
-            ? verifyError.message
-            : "Local folder write-back skipped for this file.";
-        }
-      }
-      const res = await applyAutomaticRepair({
-        issue_id: finding.id || `ISSUE-${cleanFileName}-${finding.line_number ?? 0}`,
-        issue_title: finding.title || null,
-        issue_description: finding.description || null,
+    try {
+      const entry = await logLedgerChange({
         file_path: cleanFileName,
-        severity: finding.severity,
-        proposed_code: proposedCode,
-        workspace_id: graph?.workspace_id,
-        ...(isFunctionRename ? { rename_symbol_from: renameFrom, rename_symbol_to: renameTo } : {}),
-        approval: true,
-        expected_original_code: originalCode,
-        line_number: finding.line_number ?? null,
+        severity: finding.severity.toLowerCase(),
+        changed_by: "AI",
+        details: hasAutoPatch
+          ? `AI Auto-Solved: ${finding.title || finding.suggested_fix}`
+          : `Resolved without disk modification: ${finding.title || finding.suggested_fix}`,
+        previous_code: "",
+        new_code: proposedCode,
+        workspace_root: graph?.repo_root,
+        patch: finding.patch ?? null,
+        apply_to_disk: hasAutoPatch,
       });
 
-      if (res.success) {
-        const updatedFiles = res.updated_files && Object.keys(res.updated_files).length > 0
-          ? res.updated_files
-          : { [cleanFileName]: proposedCode };
-        let localWritebackMessage = localSkipNote
-          ? `${localSkipNote} Download the updated project ZIP or keep editing in ArchiteX.`
-          : "Download the updated project ZIP to save changed files locally (or click 'Link source folder').";
-        if (sourceDirectory && canWriteToLinkedDir && originalCode !== undefined) {
-          try {
-            for (const [path, code] of Object.entries(updatedFiles)) {
-              const previousCode = graph?.file_map?.[path];
-              if (previousCode === undefined) throw new Error(`Could not verify ${path} against the uploaded project.`);
-              if (isFunctionRename) {
-                await writeRenamedLinkedSourceFile(
-                  sourceDirectory,
-                  path,
-                  previousCode,
-                  renameFrom!,
-                  renameTo!,
-                  finding,
-                  path === cleanFileName,
-                );
-              } else {
-                await writeTargetedLinkedSourceFile(sourceDirectory, path, previousCode, code, finding);
-              }
+      if (hasAutoPatch && entry?.new_code && graph?.file_map) {
+        setGraph((prev) =>
+          prev
+            ? {
+              ...prev,
+              file_map: {
+                ...(prev.file_map || {}),
+                [cleanFileName]: entry.new_code,
+              },
             }
-            localWritebackMessage = `Updated ${Object.keys(updatedFiles).length} file(s) in ${sourceDirectory.name}.`;
-          } catch (writeError) {
-            localWritebackMessage = writeError instanceof Error
-              ? `${writeError.message} The ArchiteX workspace still has the fix; download the updated project ZIP to retrieve it.`
-              : "The fix is saved in the ArchiteX workspace, but local folder write-back failed. Download the updated project ZIP to retrieve it.";
-          }
-        }
-        // Remove only this issue; multiple findings can share a file and line.
-        setFindings((prev) => prev.filter((f) => getFindingKey(f) !== findingKey));
-        setGraph((prev) => {
-          if (!prev) return prev;
-          return {
-            ...prev,
-            file_map: { ...prev.file_map, ...updatedFiles },
-            nodes: prev.nodes.map((node) => {
-              const nodePath = String(node.data.path || "").replace(/^file:/, "");
-              const kind = node.data.kind || node.type;
-              return kind === "file" && updatedFiles[nodePath]
-                ? { ...node, data: { ...node.data, source: updatedFiles[nodePath] } }
-                : node;
-            }),
-          };
-        });
-        setAutoSolveFeedback(null);
-        setRepairNotice(
-          `Fix saved to the ArchiteX workspace${res.change_id ? ` as change #${res.change_id}` : ""}. ${localWritebackMessage}`
+            : prev
         );
-        setLedgerRefresh((prev) => prev + 1);
-      } else {
-        setAutoSolveFeedback({
-          key: findingKey,
-          message: res.explanation || "The repair could not be applied.",
-          details: res.output_logs || undefined,
-        });
       }
+
+      // Remove the solved issue from the list
+      setFindings((prev) =>
+        prev.filter((f) => !(f.file_name === finding.file_name && f.line_number === finding.line_number))
+      );
+      setLedgerRefresh((prev) => prev + 1);
     } catch (err) {
       console.error(err);
       setAutoSolveFeedback({ key: findingKey, message: errorMessage(err) });
@@ -979,10 +929,10 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
   };
 
   return (
-      <div
-        className={`app-container ${theme === "light" ? "theme-light" : ""} ${sidebarResizing ? "sidebar-resizing" : ""}`}
-        style={{ "--sidebar-width": `${sidebarWidth}px` } as CSSProperties}
-      >
+    <div
+      className={`app-container ${theme === "light" ? "theme-light" : ""} ${sidebarResizing ? "sidebar-resizing" : ""}`}
+      style={{ "--sidebar-width": `${sidebarWidth}px` } as CSSProperties}
+    >
       {/* Left Sidebar */}
       <aside className="sidebar">
         {/* Header */}
@@ -1029,458 +979,485 @@ async function linkedFileExists(root: SourceDirectory, relativePath: string): Pr
         </div>
 
         <div className="sidebar-scroll-content">
-        <div className="tool-switch-bar">
-          <span className="active-tool-label">
-            <Workflow size={14} />
-            {experience === "debt" ? "Debt Detector" : "Codebase Explanation"}
-          </span>
-          {experience === "debt" && (
-            <button
-              type="button"
-              className="rollback-primary-button"
-              onClick={() => setLedgerOpen(true)}
-              title="Open change history and selectively rollback a saved change"
-            >
-              <RotateCcw size={14} />
-              <span>Rollback</span>
-            </button>
-          )}
-          <button type="button" className="tool-switch-button" onClick={() => setExperience(null)}>
-            <span>Change tool</span>
-            <ArrowRight size={14} />
-          </button>
-        </div>
-
-        {/* [Nishtha | Module 1] Repository Upload & Git Clone Zone */}
-        <div className="upload-section">
-          <div className="section-label">
-            <span>Repository Ingestion</span>
-            {(graph || fileName) && (
+          <div className="tool-switch-bar">
+            <span className="active-tool-label">
+              <Workflow size={14} />
+              {experience === "debt" ? "Debt Detector" : "Codebase Explanation"}
+            </span>
+            {experience === "debt" && (
               <button
                 type="button"
-                className="section-reset-btn"
-                onClick={() => void handleReset()}
-                title="Reset repository and clear graph"
+                className="rollback-primary-button"
+                onClick={() => setLedgerOpen(true)}
+                title="Open change history and selectively rollback a saved change"
               >
-                <RotateCcw size={11} />
-                <span>Reset</span>
+                <RotateCcw size={14} />
+                <span>Rollback</span>
               </button>
             )}
-          </div>
-
-          <div className="source-toggle">
-            <button
-              type="button"
-              className={`source-toggle-btn ${sourceMode === "zip" ? "active" : ""}`}
-              onClick={() => {
-                setSourceMode("zip");
-                setError(null);
-              }}
-            >
-              <Upload size={12} />
-              <span>ZIP Archive</span>
-            </button>
-            <button
-              type="button"
-              className={`source-toggle-btn ${sourceMode === "git" ? "active" : ""}`}
-              onClick={() => {
-                setSourceMode("git");
-                setError(null);
-              }}
-            >
-              <GitBranch size={12} />
-              <span>Git Repository</span>
+            <button type="button" className="tool-switch-button" onClick={() => setExperience(null)}>
+              <span>Change tool</span>
+              <ArrowRight size={14} />
             </button>
           </div>
 
-          {sourceMode === "zip" ? (
-            <div
-              className={`dropzone ${dragOver ? "drag-active" : ""}`}
-              onClick={() => inputRef.current?.click()}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragOver(true);
-              }}
-              onDragLeave={() => setDragOver(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDragOver(false);
-                const file = e.dataTransfer.files[0];
-                if (file) void handleFile(file);
-              }}
-            >
-              {uploading ? (
-                <Loader2 size={26} className="dropzone-icon animate-spin" />
-              ) : (
-                <Upload size={26} className="dropzone-icon" />
-              )}
-              <p className="dropzone-title">
-                {uploading ? "Ingesting & Mapping AST…" : "Drop a Python repo (.zip)"}
-              </p>
-              <p className="dropzone-subtitle">or click to browse filesystem</p>
-
-              {fileName && (
-                <div className="active-file-pill-group" onClick={(e) => e.stopPropagation()}>
-                  <div className="active-file-pill" title={fileName}>
-                    <FileCode size={12} />
-                    <span>{fileName}</span>
-                  </div>
-                  <button
-                    type="button"
-                    className="pill-reset-btn"
-                    onClick={() => void handleReset()}
-                    title="Remove repository"
-                  >
-                    <RotateCcw size={11} />
-                  </button>
-                </div>
+          {/* [Nishtha | Module 1] Repository Upload & Git Clone Zone */}
+          <div className="upload-section">
+            <div className="section-label">
+              <span>Repository Ingestion</span>
+              {(graph || fileName) && (
+                <button
+                  type="button"
+                  className="section-reset-btn"
+                  onClick={() => void handleReset()}
+                  title="Reset repository and clear graph"
+                >
+                  <RotateCcw size={11} />
+                  <span>Reset</span>
+                </button>
               )}
             </div>
-          ) : (
-            <form onSubmit={handleGitClone} className="git-form">
-              <div className="git-input-container">
-                <Globe size={14} className="git-field-icon" />
-                <input
-                  type="text"
-                  className="git-input"
-                  placeholder="https://github.com/org/repo.git"
-                  value={gitUrl}
-                  onChange={(e) => setGitUrl(e.target.value)}
-                  disabled={uploading}
-                />
+
+            <div className="source-toggle">
+              <button
+                type="button"
+                className={`source-toggle-btn ${sourceMode === "zip" ? "active" : ""}`}
+                onClick={() => {
+                  setSourceMode("zip");
+                  setError(null);
+                }}
+              >
+                <Upload size={12} />
+                <span>ZIP Archive</span>
+              </button>
+              <button
+                type="button"
+                className={`source-toggle-btn ${sourceMode === "git" ? "active" : ""}`}
+                onClick={() => {
+                  setSourceMode("git");
+                  setError(null);
+                }}
+              >
+                <GitBranch size={12} />
+                <span>Git Repository</span>
+              </button>
+            </div>
+
+            {sourceMode === "zip" ? (
+              <div
+                className={`dropzone ${dragOver ? "drag-active" : ""}`}
+                onClick={() => inputRef.current?.click()}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOver(false);
+                  const file = e.dataTransfer.files[0];
+                  if (file) void handleFile(file);
+                }}
+              >
+                {uploading ? (
+                  <Loader2 size={26} className="dropzone-icon animate-spin" />
+                ) : (
+                  <Upload size={26} className="dropzone-icon" />
+                )}
+                <p className="dropzone-title">
+                  {uploading ? "Ingesting & Mapping AST…" : "Drop a Python repo (.zip)"}
+                </p>
+                <p className="dropzone-subtitle">or click to browse filesystem</p>
+
+                {fileName && (
+                  <div className="active-file-pill-group" onClick={(e) => e.stopPropagation()}>
+                    <div className="active-file-pill" title={fileName}>
+                      <FileCode size={12} />
+                      <span>{fileName}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="pill-reset-btn"
+                      onClick={() => void handleReset()}
+                      title="Remove repository"
+                    >
+                      <RotateCcw size={11} />
+                    </button>
+                  </div>
+                )}
               </div>
-              <div className="git-row">
-                <div className="git-input-container" style={{ flex: 1 }}>
-                  <GitBranch size={13} className="git-field-icon" />
+            ) : (
+              <form onSubmit={handleGitClone} className="git-form">
+                <div className="git-input-container">
+                  <Globe size={14} className="git-field-icon" />
                   <input
                     type="text"
                     className="git-input"
-                    placeholder="branch (optional, e.g. main)"
-                    value={gitBranch}
-                    onChange={(e) => setGitBranch(e.target.value)}
+                    placeholder="https://github.com/org/repo.git"
+                    value={gitUrl}
+                    onChange={(e) => setGitUrl(e.target.value)}
                     disabled={uploading}
                   />
                 </div>
-                <button
-                  type="submit"
-                  className="git-submit-btn"
-                  disabled={uploading || !gitUrl.trim()}
-                >
-                  {uploading ? (
-                    <>
-                      <Loader2 size={13} className="animate-spin" />
-                      <span>Cloning…</span>
-                    </>
-                  ) : (
-                    <span>Clone & Scan</span>
-                  )}
-                </button>
-              </div>
-
-              {fileName && (
-                <div className="active-file-pill-group">
-                  <div className="active-file-pill" title={fileName}>
-                    <GitBranch size={12} />
-                    <span>{fileName}</span>
+                <div className="git-row">
+                  <div className="git-input-container" style={{ flex: 1 }}>
+                    <GitBranch size={13} className="git-field-icon" />
+                    <input
+                      type="text"
+                      className="git-input"
+                      placeholder="branch (optional, e.g. main)"
+                      value={gitBranch}
+                      onChange={(e) => setGitBranch(e.target.value)}
+                      disabled={uploading}
+                    />
                   </div>
                   <button
-                    type="button"
-                    className="pill-reset-btn"
-                    onClick={() => void handleReset()}
-                    title="Remove repository"
+                    type="submit"
+                    className="git-submit-btn"
+                    disabled={uploading || !gitUrl.trim()}
                   >
-                    <RotateCcw size={11} />
+                    {uploading ? (
+                      <>
+                        <Loader2 size={13} className="animate-spin" />
+                        <span>Cloning…</span>
+                      </>
+                    ) : (
+                      <span>Clone & Scan</span>
+                    )}
                   </button>
                 </div>
-              )}
-            </form>
+
+                {fileName && (
+                  <div className="active-file-pill-group">
+                    <div className="active-file-pill" title={fileName}>
+                      <GitBranch size={12} />
+                      <span>{fileName}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="pill-reset-btn"
+                      onClick={() => void handleReset()}
+                      title="Remove repository"
+                    >
+                      <RotateCcw size={11} />
+                    </button>
+                  </div>
+                )}
+              </form>
+            )}
+
+            <input
+              ref={inputRef}
+              type="file"
+              accept=".zip,application/zip"
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void handleFile(file);
+                e.target.value = "";
+              }}
+            />
+
+            {/* Validation & Ingestion Summary Badge */}
+            {graph?.validation_summary && (
+              <div className="validation-summary-card">
+                <div className="validation-badge-row">
+                  <span className="validation-stat" title={`${graph.validation_summary.valid_python_files_count} valid Python files discovered`}>
+                    <FileCode size={12} className="stat-icon text-cyan" />
+                    <strong>{graph.validation_summary.valid_python_files_count}</strong> py files
+                  </span>
+                  <span className="validation-stat" title={`${graph.validation_summary.total_loc.toLocaleString()} total lines of code`}>
+                    <Workflow size={12} className="stat-icon text-cyan" />
+                    <strong>{graph.validation_summary.total_loc.toLocaleString()}</strong> LOC
+                  </span>
+                  {graph.validation_summary.ignored_directories_count > 0 && (
+                    <span className="validation-stat muted" title={`${graph.validation_summary.ignored_directories_count} irrelevant directories filtered`}>
+                      <strong>{graph.validation_summary.ignored_directories_count}</strong> dirs filtered
+                    </span>
+                  )}
+                </div>
+                {graph.validation_summary.syntax_error_files_count > 0 && (
+                  <div
+                    className="validation-alert-pill"
+                    title={graph.validation_summary.warnings.join("\n")}
+                  >
+                    <AlertTriangle size={12} />
+                    <span>{graph.validation_summary.syntax_error_files_count} syntax warning(s)</span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* [Nishtha | Module 2] VIEW 1: ARCHITECTURE INTELLIGENCE */}
+          {experience === "explain" && (
+            <div className="architecture-panel-wrapper">
+              <ArchitectureView
+                report={archReport}
+                loading={loadingArch}
+                onSelectFile={(f) => setSelectedPath(f)}
+                selectedFile={selectedPath}
+              />
+            </div>
           )}
 
-          <input
-            ref={inputRef}
-            type="file"
-            accept=".zip,application/zip"
-            style={{ display: "none" }}
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) void handleFile(file);
-              e.target.value = "";
-            }}
-          />
-
-          {/* Validation & Ingestion Summary Badge */}
-          {graph?.validation_summary && (
-            <div className="validation-summary-card">
-              <div className="validation-badge-row">
-                <span className="validation-stat" title={`${graph.validation_summary.valid_python_files_count} valid Python files discovered`}>
-                  <FileCode size={12} className="stat-icon text-cyan" />
-                  <strong>{graph.validation_summary.valid_python_files_count}</strong> py files
-                </span>
-                <span className="validation-stat" title={`${graph.validation_summary.total_loc.toLocaleString()} total lines of code`}>
-                  <Workflow size={12} className="stat-icon text-cyan" />
-                  <strong>{graph.validation_summary.total_loc.toLocaleString()}</strong> LOC
-                </span>
-                {graph.validation_summary.ignored_directories_count > 0 && (
-                  <span className="validation-stat muted" title={`${graph.validation_summary.ignored_directories_count} irrelevant directories filtered`}>
-                    <strong>{graph.validation_summary.ignored_directories_count}</strong> dirs filtered
+          {/* [Prateek | Modules 3 & 5] VIEW 2: DEBT TRIAGE & RESOLUTION TRIGGER */}
+          {experience === "debt" && (
+            <div className="triage-section">
+              <div className="section-label">
+                <span>Technical Debt Triage</span>
+                {analyzing && (
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4, color: "var(--cyan-400)", fontSize: 10 }}>
+                    <Sparkles size={11} /> Analyzing
                   </span>
                 )}
               </div>
-              {graph.validation_summary.syntax_error_files_count > 0 && (
-                <div
-                  className="validation-alert-pill"
-                  title={graph.validation_summary.warnings.join("\n")}
-                >
-                  <AlertTriangle size={12} />
-                  <span>{graph.validation_summary.syntax_error_files_count} syntax warning(s)</span>
+
+              {repairNotice && <div className="repair-notice" role="status">{repairNotice}</div>}
+
+              {/* Severity Tabs */}
+              <div className="tabs-container">
+                {TABS.map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    className={`tab-btn ${tab === t ? "active" : ""}`}
+                    data-severity={t}
+                    aria-pressed={tab === t}
+                    onClick={() => setTab(t)}
+                  >
+                    <span className={`tab-dot tab-dot-${t.toLowerCase()}`} />
+                    <span>{t}</span>
+                    <span className="tab-count">{counts[t]}</span>
+                  </button>
+                ))}
+              </div>
+
+              {/* Model & Fallback Status Banner */}
+              {debtMeta && !analyzing && (
+                <div className={`debt-status-banner ${debtMeta.fallbackUsed ? "fallback" : "ai"}`}>
+                  <div className="debt-status-row">
+                    <Sparkles size={11} />
+                    <span>
+                      {debtMeta.fallbackUsed
+                        ? `Fallback Active (${debtMeta.model || "Static AST"})`
+                        : `AI Inspector: ${debtMeta.model || "LLM"}`}
+                    </span>
+                  </div>
+                  {debtMeta.fallbackUsed && debtMeta.fallbackReason && (
+                    <p className="debt-status-reason">{debtMeta.fallbackReason}</p>
+                  )}
                 </div>
               )}
-            </div>
-          )}
-        </div>
 
-        {/* [Nishtha | Module 2] VIEW 1: ARCHITECTURE INTELLIGENCE */}
-        {experience === "explain" && (
-          <div className="architecture-panel-wrapper">
-            <ArchitectureView
-              report={archReport}
-              loading={loadingArch}
-              onSelectFile={(f) => setSelectedPath(f)}
-              selectedFile={selectedPath}
-            />
-          </div>
-        )}
-
-        {/* [Prateek | Modules 3 & 5] VIEW 2: DEBT TRIAGE & RESOLUTION TRIGGER */}
-        {experience === "debt" && (
-          <div className="triage-section">
-            <div className="section-label">
-              <span>Technical Debt Triage</span>
-              {analyzing && (
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 4, color: "var(--cyan-400)", fontSize: 10 }}>
-                  <Sparkles size={11} /> Analyzing
-                </span>
+              {/* Error Notification */}
+              {error && (
+                <div className="error-card animate-fade-in">
+                  <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+                  <span>{error}</span>
+                </div>
               )}
-            </div>
 
-            {repairNotice && <div className="repair-notice" role="status">{repairNotice}</div>}
+              <div className="findings-scroll">
+                {visibleFindings.length === 0 && !uploading && !analyzing && (
+                  <div className="empty-state">
+                    <ShieldAlert size={28} className="empty-icon" />
+                    <p className="empty-title">
+                      No {tab.toLowerCase()} severity issues
+                    </p>
+                    <p className="empty-subtitle">
+                      {findings.length > 0
+                        ? "Switch tabs to view other detected debt."
+                        : "Repository healthy or no repo ingested."}
+                    </p>
+                  </div>
+                )}
 
-            {/* Severity Tabs */}
-            <div className="tabs-container">
-              {TABS.map((t) => (
-                <button
-                  key={t}
-                  type="button"
-                  className={`tab-btn ${tab === t ? "active" : ""}`}
-                  data-severity={t}
-                  aria-pressed={tab === t}
-                  onClick={() => setTab(t)}
-                >
-                  <span className={`tab-dot tab-dot-${t.toLowerCase()}`} />
-                  <span>{t}</span>
-                  <span className="tab-count">{counts[t]}</span>
-                </button>
-              ))}
-            </div>
+                {visibleFindings.map((finding) => {
+                  const cleanPath = finding.file_name.replace(/^file:/, "");
+                  const isSelected = selectedPath === finding.file_name;
+                  const findingKey = getFindingKey(finding);
+                  const isSolvingThis = autoSolvingId === findingKey;
+                  const isLow = finding.severity === "Low";
+                  const proposedFix = finding.proposed_code || finding.structured_plan?.proposed_code || "";
+                  const originalCode = graph?.file_map?.[cleanPath];
+                  const hasSafeAutoFix = Boolean(proposedFix && (originalCode === undefined || proposedFix !== originalCode));
 
-            {/* Error Notification */}
-            {error && (
-              <div className="error-card animate-fade-in">
-                <AlertTriangle size={15} style={{ flexShrink: 0 }} />
-                <span>{error}</span>
-              </div>
-            )}
+                  return (
+                    <div
+                      key={findingKey}
+                      className={`debt-card ${isSelected ? "selected" : ""}`}
+                      onClick={() => {
+                        setSelectedPath(finding.file_name);
 
-<div className="findings-scroll">
-  {visibleFindings.length === 0 && !uploading && !analyzing && (
-    <div className="empty-state">
-      <ShieldAlert size={28} className="empty-icon" />
-      <p className="empty-title">
-        No {tab.toLowerCase()} severity issues
-      </p>
-      <p className="empty-subtitle">
-        {findings.length > 0
-          ? "Switch tabs to view other detected debt."
-          : "Repository healthy or no repo ingested."}
-      </p>
-    </div>
-  )}
+                        if (!isLow || !hasSafeAutoFix) {
+                          setActiveFinding(finding);
+                        } else {
+                          setActiveFinding(null);
+                        }
+                      }}
+                    >
+                      <div className="card-header">
+                        <div className="card-title-group">
+                          <FileCode size={13} color="var(--cyan-400)" />
 
-  {visibleFindings.map((finding) => {
-    const cleanPath = finding.file_name.replace(/^file:/, "");
-    const isSelected = selectedPath === finding.file_name;
-    const findingKey = getFindingKey(finding);
-    const isSolvingThis = autoSolvingId === findingKey;
-    const isLow = finding.severity === "Low";
-    const proposedFix = finding.proposed_code || finding.structured_plan?.proposed_code || "";
-    const originalCode = graph?.file_map?.[cleanPath];
-    const hasSafeAutoFix = Boolean(proposedFix && (originalCode === undefined || proposedFix !== originalCode));
+                          <span className="card-file" title={cleanPath}>
+                            {cleanPath}
+                          </span>
 
-    return (
-      <div
-        key={findingKey}
-        className={`debt-card ${isSelected ? "selected" : ""}`}
-        onClick={() => {
-          setSelectedPath(finding.file_name);
-
-          if (!isLow || !hasSafeAutoFix) {
-            setActiveFinding(finding);
-          } else {
-            setActiveFinding(null);
-          }
-        }}
-      >
-        <div className="card-header">
-          <div className="card-title-group">
-            <FileCode size={13} color="var(--cyan-400)" />
-
-            <span className="card-file" title={cleanPath}>
-              {cleanPath}
-            </span>
-
-            {finding.line_number && (
-              <span className="card-line">
-                L{finding.line_number}
-              </span>
-            )}
-
-            {finding.category && (
-              <span
-                className={`category-pill ${finding.category
-                  .toLowerCase()
-                  .replace(/\s+/g, "-")}`}
-              >
-                {finding.category}
-              </span>
-            )}
-          </div>
-
-          <span
-            className={`severity-badge badge-${finding.severity.toLowerCase()}`}
-          >
-            {finding.severity}
-          </span>
-        </div>
-
-                  {finding.title && <div className="card-title-text">{finding.title}</div>}
-
-                  <p className="card-desc">
-                    {finding.description || finding.title}
-                  </p>
-
-                  {finding.root_cause && (
-                    <div className="card-root-cause">
-                      <span className="root-cause-label">Root cause</span>
-                      <span>{finding.root_cause}</span>
-                    </div>
-                  )}
-
-                  {finding.code_evidence && (
-                    <details className="card-code-evidence" onClick={(event) => event.stopPropagation()}>
-                      <summary>View code evidence</summary>
-                      <pre><code>{finding.code_evidence}</code></pre>
-                    </details>
-                  )}
-
-                  {finding.potential_impact && (
-                    <div className="card-impact-callout">
-                      <AlertCircle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
-                      <span><strong>Impact:</strong> {finding.potential_impact}</span>
-                    </div>
-                  )}
-
-                  {finding.affected_files && finding.affected_files.length > 0 && (
-                    <div className="card-affected-files">
-                      <span className="affected-label">Affected ({finding.affected_files.length}):</span>
-                      {finding.affected_files.slice(0, 3).map((f) => (
-                        <span key={f} className="affected-pill">{f.split("/").pop()}</span>
-                      ))}
-                      {finding.affected_files.length > 3 && (
-                        <span className="affected-more">+{finding.affected_files.length - 3} more</span>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="card-action-box" onClick={(e) => e.stopPropagation()}>
-                    {finding.severity === "Low" && hasSafeAutoFix ? (
-                      <div>
-                        <p className="fix-preview-text">
-                          <strong className="fix-preview-label">Suggested fix:</strong>{" "}
-                          {finding.suggested_fix}
-                        </p>
-                        <button
-                          type="button"
-                          disabled={isSolvingThis}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleAutoSolve(finding);
-                          }}
-                          className="btn-auto-solve"
-                        >
-                          {isSolvingThis ? (
-                            <>
-                              <Loader2 size={13} className="animate-spin" />
-                              <span>Auto-Solving…</span>
-                            </>
-                          ) : (
-                            <>
-                              <Sparkles size={13} />
-                              <span>Apply fix</span>
-                            </>
+                          {finding.line_number && (
+                            <span className="card-line">
+                              L{finding.line_number}
+                            </span>
                           )}
-                        </button>
-                        {autoSolveFeedback?.key === findingKey && (
-                          <div className="auto-solve-feedback" role="status">
-                            <span>{autoSolveFeedback.message}</span>
-                            {autoSolveFeedback.details && (
-                              <details className="auto-solve-validation-details">
-                                <summary>Show validation output</summary>
-                                <pre>{autoSolveFeedback.details}</pre>
-                              </details>
-                            )}
-                            {(autoSolveFeedback.message.includes("Could not find") || autoSolveFeedback.message.includes("Folder access was not granted")) && (
-                              <button
-                                type="button"
-                                className="feedback-link-button"
-                                onClick={() => {
-                                  void handleLinkSourceDirectory();
-                                }}
-                              >
-                                <FolderOpen size={13} /> Link another folder
-                              </button>
-                            )}
-                          </div>
-                        )}
+
+                          {finding.category && (
+                            <span
+                              className={`category-pill ${finding.category
+                                .toLowerCase()
+                                .replace(/\s+/g, "-")}`}
+                            >
+                              {finding.category}
+                            </span>
+                          )}
+                        </div>
+
+                        <span
+                          className={`severity-badge badge-${finding.severity.toLowerCase()}`}
+                        >
+                          {finding.severity}
+                        </span>
                       </div>
-                      ) : (
-                        <div>
-                          {finding.severity === "Low" && finding.suggested_fix && (
+
+                      {finding.title && <div className="card-title-text">{finding.title}</div>}
+
+                      <p className="card-desc">
+                        {finding.description || finding.title}
+                      </p>
+
+                      {finding.root_cause && (
+                        <div className="card-root-cause">
+                          <span className="root-cause-label">Root cause</span>
+                          <span>{finding.root_cause}</span>
+                        </div>
+                      )}
+
+                      {finding.code_evidence && (
+                        <details className="card-code-evidence" onClick={(event) => event.stopPropagation()}>
+                          <summary>View code evidence</summary>
+                          <pre><code>{finding.code_evidence}</code></pre>
+                        </details>
+                      )}
+
+                      {finding.potential_impact && (
+                        <div className="card-impact-callout">
+                          <AlertCircle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+                          <span><strong>Impact:</strong> {finding.potential_impact}</span>
+                        </div>
+                      )}
+
+                      {finding.affected_files && finding.affected_files.length > 0 && (
+                        <div className="card-affected-files">
+                          <span className="affected-label">Affected ({finding.affected_files.length}):</span>
+                          {finding.affected_files.slice(0, 3).map((f) => (
+                            <span key={f} className="affected-pill">{f.split("/").pop()}</span>
+                          ))}
+                          {finding.affected_files.length > 3 && (
+                            <span className="affected-more">+{finding.affected_files.length - 3} more</span>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="card-action-box" onClick={(e) => e.stopPropagation()}>
+                        {finding.severity === "Low" && hasSafeAutoFix ? (
+                          <div>
                             <p className="fix-preview-text">
                               <strong className="fix-preview-label">Suggested fix:</strong>{" "}
                               {finding.suggested_fix}
                             </p>
-                          )}
-                          <div style={{ display: "flex", width: "100%", justifyContent: "flex-end" }}>
                             <button
                               type="button"
-                              onClick={() => {
-                                setSelectedPath(finding.file_name);
-                                setActiveFinding(finding);
+                              disabled={isSolvingThis}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleAutoSolve(finding);
                               }}
-                              className="btn-guide"
+                              className="btn-autosolve"
+                              title={
+                                finding.patch || finding.proposed_code
+                                  ? "Apply AI patch and log to Smart Ledger"
+                                  : "No auto-patch available; log resolution to Smart Ledger without modifying file"
+                              }
                             >
-                              Open Resolution Guide
+                              {isSolvingThis ? (
+                                <>
+                                  <Loader2 size={13} className="animate-spin" />
+                                  <span>Applying…</span>
+                                </>
+                              ) : finding.patch || finding.proposed_code ? (
+                                <>
+                                  <Sparkles size={13} />
+                                  <span>AI Auto-Solve</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Sparkles size={13} />
+                                  <span>Mark Resolved</span>
+                                </>
+                              )}
                             </button>
+                            {autoSolveFeedback?.key === findingKey && (
+                              <div className="auto-solve-feedback" role="status">
+                                <span>{autoSolveFeedback.message}</span>
+                                {autoSolveFeedback.details && (
+                                  <details className="auto-solve-validation-details">
+                                    <summary>Show validation output</summary>
+                                    <pre>{autoSolveFeedback.details}</pre>
+                                  </details>
+                                )}
+                                {(autoSolveFeedback.message.includes("Could not find") || autoSolveFeedback.message.includes("Folder access was not granted")) && (
+                                  <button
+                                    type="button"
+                                    className="feedback-link-button"
+                                    onClick={() => {
+                                      void handleLinkSourceDirectory();
+                                    }}
+                                  >
+                                    <FolderOpen size={13} /> Link another folder
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </div>
-                        </div>
-                      )}
+                        ) : (
+                          <div>
+                            {finding.severity === "Low" && finding.suggested_fix && (
+                              <p className="fix-preview-text">
+                                <strong className="fix-preview-label">Suggested fix:</strong>{" "}
+                                {finding.suggested_fix}
+                              </p>
+                            )}
+                            <div style={{ display: "flex", width: "100%", justifyContent: "flex-end" }}>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedPath(finding.file_name);
+                                  setActiveFinding(finding);
+                                }}
+                                className="btn-guide"
+                              >
+                                Open Resolution Guide
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
-          </div>
-        )}
+          )}
         </div>
       </aside>
 

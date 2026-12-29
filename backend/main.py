@@ -24,6 +24,9 @@ from services.architecture_explainer import (
     answer_codebase_question,
     generate_onboarding_documentation,
 )
+from services.ast_parser import ingest_zip
+from services.debt_detector import DebtReport, GraphPayload, LinePatch, _apply_line_patch, analyze_debt
+from services.llm_router import generate_completion
 from services.workspace_manager import (
     create_workspace_from_zip,
     create_workspace_from_git,
@@ -107,15 +110,13 @@ class RouterCompareRequest(BaseModel):
 class LedgerLogRequest(BaseModel):
     file_path: str
     severity: str
-    changed_by: str = "AI"
-    details: Optional[str] = ""
-    previous_code: Optional[str] = ""
-    new_code: Optional[str] = ""
+    changed_by: str
+    details: str
+    previous_code: str = ""
+    new_code: str = ""
     workspace_root: Optional[str] = None
-    issue_id: Optional[str] = None
-    validation_result: Optional[str] = None
-    record_only: bool = False
-    file_changes: Optional[List[dict[str, str]]] = None
+    patch: Optional[LinePatch] = None
+    apply_to_disk: bool = True
 
 class RollbackRequest(BaseModel):
     id: int
@@ -312,28 +313,67 @@ def get_ledger() -> List[dict]:
 
 @app.post("/api/ledger/log")
 def log_ledger_change(request: LedgerLogRequest):
-    try:
-        entry = ledger.insert_log(
-            file_path=request.file_path,
-            previous_code=request.previous_code or "",
-            new_code=request.new_code or "",
-            severity=request.severity,
-            changed_by=request.changed_by,
-            details=request.details,
-            issue_id=request.issue_id,
-            validation_result=request.validation_result,
-            workspace_root=request.workspace_root,
-            write_to_disk=not request.record_only,
-            record_only=request.record_only,
-            file_changes=request.file_changes,
-        )
-        return entry.model_dump()
-    except ConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    timestamp = datetime.now().isoformat()
+
+    # Handle workspace_root if frontend provides it (prevent path traversal)
+    file_path = request.file_path
+    if request.workspace_root:
+        root_resolved = os.path.realpath(request.workspace_root)
+        candidate = os.path.realpath(os.path.join(root_resolved, request.file_path))
+        if not candidate.startswith(root_resolved):
+            raise HTTPException(status_code=400, detail="Target file_path escapes workspace_root.")
+        file_path = candidate
+
+    actual_previous_code = request.previous_code
+    final_new_code = request.new_code
+
+    _PLACEHOLDER_PREFIXES = (
+        "# [ArchiteX Auto-Solve]",
+        "# AI auto-remediation applied",
+        "# User custom modifications applied",
+    )
+
+    # ⚡ INCREMENTAL & SAFE PHYSICAL FILE UPDATE LOGIC ⚡
+    if os.path.exists(file_path):
+        try:
+            with open(file_path, 'r', encoding='utf-8') as f:
+                actual_previous_code = f.read()
+
+            if request.apply_to_disk:
+                if request.patch is not None:
+                    patched = _apply_line_patch(actual_previous_code, request.patch.model_dump())
+                    if patched is not None:
+                        final_new_code = patched
+
+                is_placeholder = not final_new_code.strip() or any(
+                    final_new_code.strip().startswith(p) for p in _PLACEHOLDER_PREFIXES
+                )
+                if not is_placeholder:
+                    with open(file_path, 'w', encoding='utf-8') as f:
+                        f.write(final_new_code)
+                    print(f"✅ Physically updated file: {file_path}")
+                else:
+                    print(f"ℹ️ Audit-only ledger log (skipped disk overwrite): {file_path}")
+        except Exception as e:
+            print(f"⚠️ Failed to write to {file_path}: {e}")
+    else:
+        print(f"⚠️ File not found on disk (skipping physical write): {file_path}")
+
+    # SAVE TO DB
+    conn = sqlite3.connect('ledger.db')
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute('''
+        INSERT INTO ledger (timestamp, file_path, severity, changed_by, details, previous_code, new_code, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'active')
+    ''', (timestamp, request.file_path, request.severity, request.changed_by, request.details, actual_previous_code, final_new_code))
+    
+    conn.commit()
+    cursor.execute("SELECT * FROM ledger WHERE id = last_insert_rowid()")
+    new_row = dict(cursor.fetchone())
+    conn.close()
+    
+    return new_row
 
 @app.post("/api/ledger/rollback")
 def rollback_ledger_change(request: RollbackRequest):

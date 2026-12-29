@@ -191,19 +191,20 @@ export default function ResolutionView({ finding, onResolved, onClose, workspace
     setIsSubmitting(true);
     setFeedback(null);
 
-    const fileChangeMap = new Map<string, string>();
-    if (!followedExact && customFileContent) {
-      fileChangeMap.set(cleanFilePath, customFileContent);
-    }
-    const fileChanges = Array.from(fileChangeMap, ([file_path, new_code]) => ({
-      file_path,
-      new_code,
-      expected_code: sourceFiles?.[file_path],
-    }));
+    const exactCode = finding.proposed_code || plan?.proposed_code || "";
+    const hasExactPatch = Boolean(finding.patch || exactCode.trim());
+    const hasCustomFile = Boolean(customFileContent && customFileContent.trim());
+
+    const applyToDisk = followedExact ? hasExactPatch : hasCustomFile;
+    const newCode = followedExact ? exactCode : (customFileContent || "");
 
     const details = followedExact
-      ? `Completed Guided Repair Plan for: ${finding.title || finding.suggested_fix}`
-      : (customNotes ? `User Custom Fix: ${customNotes}` : `User uploaded updated file: ${customFileName || cleanFilePath}`);
+      ? hasExactPatch
+        ? `Applied AI suggested resolution: ${finding.title || finding.suggested_fix}`
+        : `Logged AI resolution note (manual edit): ${finding.title || finding.suggested_fix}`
+      : customNotes
+        ? `User Custom Fix: ${customNotes}`
+        : `User uploaded updated file: ${customFileName || cleanFilePath}`;
 
     try {
       await logLedgerChange({
@@ -213,10 +214,10 @@ export default function ResolutionView({ finding, onResolved, onClose, workspace
         issue_id: finding.id || `${finding.file_name}:${finding.line_number ?? 0}`,
         details: details,
         previous_code: "",
-        new_code: fileChanges[0]?.new_code || "",
+        new_code: newCode,
         workspace_root: workspaceRoot,
-        file_changes: fileChanges.length ? fileChanges : undefined,
-        record_only: fileChanges.length === 0,
+        patch: followedExact ? (finding.patch ?? null) : null,
+        apply_to_disk: applyToDisk,
       });
 
       setFeedback(`Repair saved as one combined history entry${fileChanges.length ? ` (${fileChanges.length} file${fileChanges.length === 1 ? "" : "s"})` : ""}.`);

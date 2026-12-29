@@ -202,7 +202,12 @@ export type StructuredRemediationPlan = {
   proposed_code: string;
   diff_summary: string;
   blast_radius: string;
-  guided_plan?: GuidedRepairPlan | null;
+};
+
+export type LinePatch = {
+  start_line: number;
+  end_line: number;
+  replacement: string;
 };
 
 export type DebtFinding = {
@@ -220,6 +225,7 @@ export type DebtFinding = {
   potential_impact?: string;
   affected_files?: string[];
   proposed_code?: string | null;
+  patch?: LinePatch | null;
   structured_plan?: StructuredRemediationPlan | null;
   status?: string;
 };
@@ -228,6 +234,7 @@ export type DebtReport = {
   findings: DebtFinding[];
   model?: string | null;
   fallback_used?: boolean;
+  fallback_reason?: string | null;
   summary_counts?: {
     High?: number;
     Medium?: number;
@@ -276,151 +283,6 @@ export type LedgerLogRequest = {
   validation_result?: string;
   record_only?: boolean;
   workspace_root?: string;
-  file_changes?: Array<{ file_path: string; new_code: string; expected_code?: string }>;
-};
-
-// =====================================================================
-// [Rayna | Module 6] Automatic Repair Engine Types
-// =====================================================================
-
-export type RepairApplyRequest = {
-  issue_id: string;
-  issue_title?: string | null;
-  issue_description?: string | null;
-  file_path: string;
-  severity: string;
-  proposed_code: string;
-  workspace_root?: string | null;
-  workspace_id?: string | null;
-  approval: boolean;
-  original_code_hash?: string | null;
-  expected_original_code?: string | null;
-  line_number?: number | null;
-  rename_symbol_from?: string | null;
-  rename_symbol_to?: string | null;
-};
-
-export type RepairApplyResult = {
-  success: boolean;
-  issue_id: string;
-  file_path: string;
-  severity: string;
-  validation_status: "PASSED" | "FAILED" | "REJECTED" | "BLOCKED" | "CONFLICT" | string;
-  output_logs: string;
-  rollback_status: "NOT_NEEDED" | "RESTORED" | "NOT_APPLICABLE" | string;
-  explanation: string;
-  change_id?: number | null;
-  details?: { file: string; check: string; status: string; error?: string }[];
-  updated_files?: Record<string, string>;
-};
-
-// =====================================================================
-// [Prateek | Module 4] Multi-Model AI Router Types
-// =====================================================================
-
-export type TaskType =
-  | "architecture_analysis"
-  | "code_remediation"
-  | "security_audit"
-  | "quick_fix"
-  | "explanation"
-  | "general";
-
-export type OptimizationStrategy =
-  | "balanced"
-  | "cost_optimized"
-  | "speed_optimized"
-  | "quality_optimized";
-
-export type ModelHealthStatus =
-  | "Available"
-  | "Cooling Down"
-  | "Degraded"
-  | "Unavailable";
-
-export type ModelProfile = {
-  id: string;
-  name: string;
-  provider: string;
-  cost_input_per_m: number;
-  cost_output_per_m: number;
-  avg_latency_ms: number;
-  quality_rating: number;
-  context_window: number;
-  specializations: TaskType[];
-  is_configured: boolean;
-  health_status: ModelHealthStatus;
-  success_rate: number;
-  consecutive_failures: number;
-  last_latency_ms: number;
-  last_error?: string | null;
-};
-
-export type RouterResponse = {
-  content: string;
-  model: string;
-  provider: string;
-  task_type: TaskType;
-  strategy: OptimizationStrategy;
-  fallback_used: boolean;
-  fallback_reason?: string | null;
-  fallback_chain: string[];
-  latency_ms: number;
-  estimated_cost: number;
-  tokens_used: Record<string, number>;
-};
-
-export type ModelEvaluationScore = {
-  model: string;
-  provider: string;
-  content: string;
-  quality_score: number;
-  relevance_score: number;
-  overall_score: number;
-  latency_ms: number;
-  estimated_cost: number;
-  syntax_valid: boolean;
-  is_winner?: boolean;
-  strengths: string[];
-};
-
-export type ComparisonReport = {
-  prompt: string;
-  task_type: TaskType;
-  strategy: OptimizationStrategy;
-  evaluations: ModelEvaluationScore[];
-  winning_model: string;
-  recommendation_reason: string;
-};
-
-export type GuidedInstructionStep = {
-  phase?: string;
-  title: string;
-  instruction: string;
-  reason?: string;
-  risk?: string;
-};
-
-export type AIRepairFixRequest = {
-  file_path: string;
-  issue_title: string;
-  issue_description?: string;
-  root_cause?: string;
-  suggested_fix?: string;
-  line_number?: number | null;
-  source_code: string;
-  downstream_files?: string[];
-  instruction_mode?: boolean;
-};
-
-export type AIRepairFixResponse = {
-  success: boolean;
-  proposed_code: string;
-  updated_snippet: string;
-  target_line_range: string;
-  explanation: string;
-  instructions?: GuidedInstructionStep[];
-  model_used: string;
-  fallback_used: boolean;
-  error?: string | null;
+  patch?: LinePatch | null;
+  apply_to_disk?: boolean;
 };
