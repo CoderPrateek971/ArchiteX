@@ -36,13 +36,20 @@ export default function ResolutionView({ finding, onResolved, onClose, workspace
     setIsSubmitting(true);
     setFeedback(null);
 
-    const newCode = followedExact
-      ? (finding.proposed_code || plan?.proposed_code || "# AI auto-remediation applied\n")
-      : (customFileContent || customNotes || "# User custom modifications applied\n");
+    const exactCode = finding.proposed_code || plan?.proposed_code || "";
+    const hasExactPatch = Boolean(finding.patch || exactCode.trim());
+    const hasCustomFile = Boolean(customFileContent && customFileContent.trim());
+
+    const applyToDisk = followedExact ? hasExactPatch : hasCustomFile;
+    const newCode = followedExact ? exactCode : (customFileContent || "");
 
     const details = followedExact
-      ? `Applied AI suggested resolution: ${finding.title || finding.suggested_fix}`
-      : (customNotes ? `User Custom Fix: ${customNotes}` : `User uploaded updated file: ${customFileName || cleanFilePath}`);
+      ? hasExactPatch
+        ? `Applied AI suggested resolution: ${finding.title || finding.suggested_fix}`
+        : `Logged AI resolution note (manual edit): ${finding.title || finding.suggested_fix}`
+      : customNotes
+      ? `User Custom Fix: ${customNotes}`
+      : `User uploaded updated file: ${customFileName || cleanFilePath}`;
 
     try {
       await logLedgerChange({
@@ -50,9 +57,11 @@ export default function ResolutionView({ finding, onResolved, onClose, workspace
         severity: finding.severity.toLowerCase(),
         changed_by: followedExact ? "AI" : "User",
         details: details,
-        previous_code: "Original state recorded in ledger",
+        previous_code: "",
         new_code: newCode,
         workspace_root: workspaceRoot,
+        patch: followedExact ? (finding.patch ?? null) : null,
+        apply_to_disk: applyToDisk,
       });
 
       setFeedback("✨ Logged successfully to the Smart Ledger!");

@@ -18,7 +18,7 @@ from services.architecture_explainer import (
     generate_onboarding_documentation,
 )
 from services.ast_parser import ingest_zip
-from services.debt_detector import DebtReport, GraphPayload, analyze_debt
+from services.debt_detector import DebtReport, GraphPayload, LinePatch, _apply_line_patch, analyze_debt
 from services.llm_router import generate_completion
 from services.workspace_manager import (
     cleanup_workspace,
@@ -73,9 +73,11 @@ class LedgerLogRequest(BaseModel):
     severity: str
     changed_by: str
     details: str
-    previous_code: str
-    new_code: str
+    previous_code: str = ""
+    new_code: str = ""
     workspace_root: Optional[str] = None
+    patch: Optional[LinePatch] = None
+    apply_to_disk: bool = True
 
 class RollbackRequest(BaseModel):
     id: int
@@ -186,30 +188,49 @@ def get_ledger() -> List[dict]:
 @app.post("/api/ledger/log")
 def log_ledger_change(request: LedgerLogRequest):
     timestamp = datetime.now().isoformat()
-    
-    # Handle workspace_root if frontend provides it
+
+    # Handle workspace_root if frontend provides it (prevent path traversal)
     file_path = request.file_path
     if request.workspace_root:
-        file_path = os.path.join(request.workspace_root, request.file_path)
+        root_resolved = os.path.realpath(request.workspace_root)
+        candidate = os.path.realpath(os.path.join(root_resolved, request.file_path))
+        if not candidate.startswith(root_resolved):
+            raise HTTPException(status_code=400, detail="Target file_path escapes workspace_root.")
+        file_path = candidate
 
     actual_previous_code = request.previous_code
+    final_new_code = request.new_code
 
-    # ⚡ PHYSICAL FILE OVERWRITE LOGIC ⚡
+    _PLACEHOLDER_PREFIXES = (
+        "# [ArchiteX Auto-Solve]",
+        "# AI auto-remediation applied",
+        "# User custom modifications applied",
+    )
+
+    # ⚡ INCREMENTAL & SAFE PHYSICAL FILE UPDATE LOGIC ⚡
     if os.path.exists(file_path):
         try:
-            # 1. Read and save the EXACT original code to ensure rollback works perfectly
             with open(file_path, 'r', encoding='utf-8') as f:
                 actual_previous_code = f.read()
-            
-            # 2. Overwrite the file with the new code
-            with open(file_path, 'w', encoding='utf-8') as f:
-                f.write(request.new_code)
-                
-            print(f"✅ Physically updated file: {file_path}")
+
+            if request.apply_to_disk:
+                if request.patch is not None:
+                    patched = _apply_line_patch(actual_previous_code, request.patch.model_dump())
+                    if patched is not None:
+                        final_new_code = patched
+
+                is_placeholder = not final_new_code.strip() or any(
+                    final_new_code.strip().startswith(p) for p in _PLACEHOLDER_PREFIXES
+                )
+                if not is_placeholder:
+                    with open(file_path, 'w', encoding='utf-8') as f:
+                        f.write(final_new_code)
+                    print(f"✅ Physically updated file: {file_path}")
+                else:
+                    print(f"ℹ️ Audit-only ledger log (skipped disk overwrite): {file_path}")
         except Exception as e:
             print(f"⚠️ Failed to write to {file_path}: {e}")
     else:
-        # If running from a temporary .zip extraction, it skips safely
         print(f"⚠️ File not found on disk (skipping physical write): {file_path}")
 
     # SAVE TO DB
@@ -219,7 +240,7 @@ def log_ledger_change(request: LedgerLogRequest):
     cursor.execute('''
         INSERT INTO ledger (timestamp, file_path, severity, changed_by, details, previous_code, new_code, status)
         VALUES (?, ?, ?, ?, ?, ?, ?, 'active')
-    ''', (timestamp, request.file_path, request.severity, request.changed_by, request.details, actual_previous_code, request.new_code))
+    ''', (timestamp, request.file_path, request.severity, request.changed_by, request.details, actual_previous_code, final_new_code))
     
     conn.commit()
     cursor.execute("SELECT * FROM ledger WHERE id = last_insert_rowid()")

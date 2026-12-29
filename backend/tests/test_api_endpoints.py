@@ -141,6 +141,70 @@ class TestApiEndpoints(unittest.TestCase):
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    def test_incremental_patch_and_safe_audit_only_ledger(self):
+        """Verify sequential line patches preserve earlier edits and placeholder comments never overwrite files."""
+        temp_dir = tempfile.mkdtemp()
+        try:
+            target = Path(temp_dir) / "sample.py"
+            target.write_text("from math import *\nx = 1\ndef bad():\n    return x\n", encoding="utf-8")
+
+            # 1. Apply Fix 1 via patch on line 1
+            res1 = self.client.post(
+                "/api/ledger/log",
+                json={
+                    "file_path": "sample.py",
+                    "severity": "low",
+                    "changed_by": "AI",
+                    "details": "Fix wildcard import",
+                    "previous_code": "",
+                    "new_code": "",
+                    "workspace_root": temp_dir,
+                    "patch": {"start_line": 1, "end_line": 1, "replacement": "import math"},
+                    "apply_to_disk": True,
+                },
+            )
+            self.assertEqual(res1.status_code, 200)
+            self.assertIn("import math", target.read_text(encoding="utf-8"))
+
+            # 2. Apply Fix 2 via patch on line 3 without overwriting Fix 1
+            res2 = self.client.post(
+                "/api/ledger/log",
+                json={
+                    "file_path": "sample.py",
+                    "severity": "low",
+                    "changed_by": "AI",
+                    "details": "Rename bad function",
+                    "previous_code": "",
+                    "new_code": "",
+                    "workspace_root": temp_dir,
+                    "patch": {"start_line": 3, "end_line": 3, "replacement": "def compute_value():"},
+                    "apply_to_disk": True,
+                },
+            )
+            self.assertEqual(res2.status_code, 200)
+            after_two = target.read_text(encoding="utf-8")
+            self.assertIn("import math", after_two)
+            self.assertIn("def compute_value():", after_two)
+
+            # 3. Placeholder or apply_to_disk=False must NOT overwrite the file on disk
+            res3 = self.client.post(
+                "/api/ledger/log",
+                json={
+                    "file_path": "sample.py",
+                    "severity": "medium",
+                    "changed_by": "User",
+                    "details": "Manual note only",
+                    "previous_code": "",
+                    "new_code": "# [ArchiteX Auto-Solve] Resolved something\n",
+                    "workspace_root": temp_dir,
+                    "apply_to_disk": False,
+                },
+            )
+            self.assertEqual(res3.status_code, 200)
+            self.assertEqual(target.read_text(encoding="utf-8"), after_two)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

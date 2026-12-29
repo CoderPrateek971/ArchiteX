@@ -151,6 +151,12 @@ export type StructuredRemediationPlan = {
   blast_radius: string;
 };
 
+export type LinePatch = {
+  start_line: number;
+  end_line: number;
+  replacement: string;
+};
+
 export type DebtFinding = {
   id?: string;
   file_name: string;
@@ -162,6 +168,7 @@ export type DebtFinding = {
   dependencies?: string[];
   suggested_fix: string;
   proposed_code?: string | null;
+  patch?: LinePatch | null;
   structured_plan?: StructuredRemediationPlan | null;
   status?: string;
 };
@@ -170,6 +177,7 @@ export type DebtReport = {
   findings: DebtFinding[];
   model?: string | null;
   fallback_used?: boolean;
+  fallback_reason?: string | null;
   summary_counts?: {
     High?: number;
     Medium?: number;
@@ -202,4 +210,6 @@ export type LedgerLogRequest = {
   changed_by: LedgerChangedBy;
   details?: string;
   workspace_root?: string;
+  patch?: LinePatch | null;
+  apply_to_disk?: boolean;
 };

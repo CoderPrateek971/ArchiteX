@@ -54,6 +54,11 @@ export default function App() {
   const [fileName, setFileName] = useState<string | null>(null);
   const [graph, setGraph] = useState<GraphPayload | null>(null);
   const [findings, setFindings] = useState<DebtFinding[]>([]);
+  const [debtMeta, setDebtMeta] = useState<{
+    model?: string | null;
+    fallbackUsed: boolean;
+    fallbackReason?: string | null;
+  } | null>(null);
   const [tab, setTab] = useState<Severity>("High");
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [activeFinding, setActiveFinding] = useState<DebtFinding | null>(null);
@@ -93,12 +98,18 @@ export default function App() {
     setLoadingArch(true);
     setOnboardingDoc(null);
     setSelectedNode(null);
+    setDebtMeta(null);
 
     // 1. Analyze Debt
     try {
       const report = await analyzeDebt(nextGraph);
       const incoming = report.findings || [];
       setFindings(incoming);
+      setDebtMeta({
+        model: report.model,
+        fallbackUsed: Boolean(report.fallback_used),
+        fallbackReason: report.fallback_reason,
+      });
 
       // Auto-switch to tab with findings if current tab is empty
       if (incoming.length > 0) {
@@ -139,6 +150,7 @@ export default function App() {
     setError(null);
     setUploading(true);
     setFindings([]);
+    setDebtMeta(null);
     setSelectedPath(null);
     setActiveFinding(null);
 
@@ -164,6 +176,7 @@ export default function App() {
     setError(null);
     setUploading(true);
     setFindings([]);
+    setDebtMeta(null);
     setSelectedPath(null);
     setActiveFinding(null);
 
@@ -186,6 +199,7 @@ export default function App() {
     setGraph(null);
     setFileName(null);
     setFindings([]);
+    setDebtMeta(null);
     setSelectedPath(null);
     setActiveFinding(null);
     setSelectedNode(null);
@@ -250,18 +264,37 @@ export default function App() {
     const proposedCode =
       finding.proposed_code ||
       (finding.structured_plan ? finding.structured_plan.proposed_code : "") ||
-      `# [ArchiteX Auto-Solve] Resolved ${finding.title || "Low severity debt"}\n`;
+      "";
+    const hasAutoPatch = Boolean(finding.patch || proposedCode.trim());
 
     try {
-      await logLedgerChange({
+      const entry = await logLedgerChange({
         file_path: cleanFileName,
         severity: finding.severity.toLowerCase(),
         changed_by: "AI",
-        details: `AI Auto-Solved: ${finding.title || finding.suggested_fix}`,
-        previous_code: "Original code prior to auto-solve",
+        details: hasAutoPatch
+          ? `AI Auto-Solved: ${finding.title || finding.suggested_fix}`
+          : `Resolved without disk modification: ${finding.title || finding.suggested_fix}`,
+        previous_code: "",
         new_code: proposedCode,
         workspace_root: graph?.repo_root,
+        patch: finding.patch ?? null,
+        apply_to_disk: hasAutoPatch,
       });
+
+      if (hasAutoPatch && entry?.new_code && graph?.file_map) {
+        setGraph((prev) =>
+          prev
+            ? {
+                ...prev,
+                file_map: {
+                  ...(prev.file_map || {}),
+                  [cleanFileName]: entry.new_code,
+                },
+              }
+            : prev
+        );
+      }
 
       // Remove the solved issue from the list
       setFindings((prev) =>
@@ -585,6 +618,23 @@ export default function App() {
               ))}
             </div>
 
+            {/* Model & Fallback Status Banner */}
+            {debtMeta && !analyzing && (
+              <div className={`debt-status-banner ${debtMeta.fallbackUsed ? "fallback" : "ai"}`}>
+                <div className="debt-status-row">
+                  <Sparkles size={11} />
+                  <span>
+                    {debtMeta.fallbackUsed
+                      ? `Fallback Active (${debtMeta.model || "Static AST"})`
+                      : `AI Inspector: ${debtMeta.model || "LLM"}`}
+                  </span>
+                </div>
+                {debtMeta.fallbackUsed && debtMeta.fallbackReason && (
+                  <p className="debt-status-reason">{debtMeta.fallbackReason}</p>
+                )}
+              </div>
+            )}
+
             {/* Error Notification */}
             {error && (
               <div className="error-card animate-fade-in">
@@ -652,16 +702,26 @@ export default function App() {
                             void handleAutoSolve(finding);
                           }}
                           className="btn-autosolve"
+                          title={
+                            finding.patch || finding.proposed_code
+                              ? "Apply AI patch and log to Smart Ledger"
+                              : "No auto-patch available; log resolution to Smart Ledger without modifying file"
+                          }
                         >
                           {isAutoSolving ? (
                             <>
                               <Loader2 size={13} className="animate-spin" />
-                              <span>Auto-Solving…</span>
+                              <span>Applying…</span>
+                            </>
+                          ) : finding.patch || finding.proposed_code ? (
+                            <>
+                              <Sparkles size={13} />
+                              <span>AI Auto-Solve</span>
                             </>
                           ) : (
                             <>
                               <Sparkles size={13} />
-                              <span>AI Auto-Solve</span>
+                              <span>Mark Resolved</span>
                             </>
                           )}
                         </button>
